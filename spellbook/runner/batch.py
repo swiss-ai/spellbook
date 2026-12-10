@@ -18,7 +18,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from spellbook.runner.slurm import Job, build_srun_command
+from spellbook.runner.edf import build_cache_env
+from spellbook.runner.slurm import Job, build_clean_host_env, build_srun_command
 from spellbook.runner.step import FileReady, HttpReady, ReadyCheck, Step, TcpReady, load_symbol
 
 
@@ -105,19 +106,30 @@ class BatchContext:
             return resolved
         return None
 
-    def base_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        env = dict(os.environ)
-        env["SB_RUN_DIR"] = str(self.run_dir)
+    def base_env(
+        self, extra: dict[str, str] | None = None, *, for_host: bool = False
+    ) -> dict[str, str]:
+        declared = build_cache_env(
+            jit_cache=self.job.resources.jit_cache,
+            job_tag=self.slurm_job_id if self.slurm_job_id != "local" else str(os.getpid()),
+        )
+        declared["SB_RUN_DIR"] = str(self.run_dir)
         if self.edf_path is not None:
-            env["SB_EDF"] = str(self.edf_path)
-        env.setdefault("MASTER_ADDR", self.master_addr)
-        env.setdefault("MASTER_PORT", str(self.job.master_port))
+            declared["SB_EDF"] = str(self.edf_path)
+        declared["MASTER_ADDR"] = self.master_addr
+        declared["MASTER_PORT"] = str(self.job.master_port)
         for k, v in self.inputs.items():
-            env[f"SB_INPUT_{k.upper().replace('-', '_')}"] = v
-        env.update(self.job.env)
+            declared[f"SB_INPUT_{k.upper().replace('-', '_')}"] = v
+        declared.update(self.job.env)
         if extra:
-            env.update(extra)
-        return env
+            declared.update(extra)
+        return build_clean_host_env(
+            pass_env=self.job.resources.pass_env,
+            extra=declared,
+            keep_slurm=True,
+            inherit_env=self.job.resources.inherit_env,
+            include_venv_bin=for_host,
+        )
 
     def _build_step_argv(self, step: Step, *, use_container: bool = True) -> list[str]:
         payload = step.materialize_payload(self.steps_dir)
@@ -196,7 +208,9 @@ class BatchContext:
     def sh(self, script: str, *, check: bool = True, env: dict[str, str] | None = None) -> int:
         """Run inline bash directly on the compute host node."""
         res = subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", script], env=self.base_env(env), check=False
+            ["bash", "-euo", "pipefail", "-c", script],
+            env=self.base_env(env, for_host=True),
+            check=False,
         )
         if check and res.returncode != 0:
             raise subprocess.CalledProcessError(res.returncode, ["bash", "-c", script])
@@ -355,7 +369,9 @@ class BatchContext:
                     thread.start()
                 else:
                     cmd = self._build_step_argv(step)
-                    proc = subprocess.Popen(cmd, env=self.base_env(step.env), cwd=step.cwd)
+                    proc = subprocess.Popen(
+                        cmd, env=self.base_env(step.env, for_host=step.host), cwd=step.cwd
+                    )
                     with self._lock:
                         self.active_procs[name] = proc
                     running_procs[name] = (step, proc)

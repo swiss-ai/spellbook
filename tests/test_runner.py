@@ -388,3 +388,51 @@ def test_ray_shim_defaults_to_one_rank_per_node_and_strips_slurm_env(tmp_path: P
     assert out["NOSET_CVD"] is None
     assert (tmp_path / "ray-run" / "ray-88888" / "driver-exit.txt").read_text().strip() == "0"
     assert "start --node-ip-address=10.0.0.1" in ray_log.read_text()
+
+
+def test_clean_env_isolation_blocks_leaks_and_keeps_secrets_off_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from spellbook.runner import build_clean_host_env, build_sbatch_export_arg
+
+    monkeypatch.setenv("LEAKED_SHELL_VAR", "should-not-leak")
+    monkeypatch.setenv("VIRTUAL_ENV", "/tmp/dirty-venv")
+    monkeypatch.setenv("SLURM_EXPORT_ENV", "NONE")
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    monkeypatch.setenv("HF_TOKEN", "hf_super_secret_token")
+
+    cleaned = build_clean_host_env(pass_env=["HF_TOKEN"], extra={"DECLARED": "1"})
+    assert "LEAKED_SHELL_VAR" not in cleaned
+    assert "VIRTUAL_ENV" not in cleaned
+    assert "SLURM_EXPORT_ENV" not in cleaned
+    assert cleaned["SLURM_JOB_ID"] == "4242"
+    assert cleaned["HF_TOKEN"] == "hf_super_secret_token"
+    assert cleaned["DECLARED"] == "1"
+    assert cleaned["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+
+    edf = tmp_path / "env.toml"
+    edf.write_text('image = "/capstor/test.sqsh"\n')
+    job = Job(
+        name="clean-env-job",
+        steps=[Step("train", command=["python3", "train.py"])],
+        resources=Resources(nodes=1, gpus_per_node=4, env=edf, pass_env=["HF_TOKEN"]),
+    )
+    res = job.submit(run_dir=tmp_path / "run-clean", dry_run=True)
+    launch_text = Path(res["launch_script"]).read_text()
+    job_json_text = (tmp_path / "run-clean" / "job.json").read_text()
+
+    assert "#SBATCH --export=NONE" in launch_text
+    assert "unset SLURM_EXPORT_ENV" in launch_text
+    assert "--export=ALL" in launch_text
+    # Secret value must never be written to launch.sh or job.json!
+    assert "hf_super_secret_token" not in launch_text
+    assert "hf_super_secret_token" not in job_json_text
+    # sbatch CLI passes --export=NONE,...,HF_TOKEN
+    export_flags = [a for a in res["sbatch_command"] if a.startswith("--export=")]
+    assert len(export_flags) == 1
+    assert export_flags[0].startswith("--export=NONE,")
+    assert "HF_TOKEN" in export_flags[0]
+    assert "LEAKED_SHELL_VAR" not in export_flags[0]
+
+    # inherit_env=True disables --export=NONE isolation
+    assert build_sbatch_export_arg(Resources(inherit_env=True)) is None

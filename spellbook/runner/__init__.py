@@ -14,11 +14,14 @@ from spellbook.runner.hooks import AutoRequeue, Hook, ManifestTracker, Vetnode
 from spellbook.runner.overlays import MaterializedOverlay, SourceOverlay, parse_overlay_spec
 from spellbook.runner.shims import Debugpy, NsysProfile, RankShim, RayShim, TorchDistShim
 from spellbook.runner.slurm import (
+    DEFAULT_HOST_ENV_ALLOWLIST,
     Job,
     Resources,
     alloc_list,
     alloc_start,
     alloc_stop,
+    build_clean_host_env,
+    build_sbatch_export_arg,
     build_srun_command,
     run_ephemeral,
 )
@@ -26,6 +29,7 @@ from spellbook.runner.step import FileReady, HttpReady, ReadyCheck, Step, TcpRea
 
 __all__ = [
     "DEFAULT_EDF",
+    "DEFAULT_HOST_ENV_ALLOWLIST",
     "DEFAULT_MEGACHONK_EDF",
     "AutoRequeue",
     "BatchContext",
@@ -51,6 +55,8 @@ __all__ = [
     "alloc_start",
     "alloc_stop",
     "build_cache_env",
+    "build_clean_host_env",
+    "build_sbatch_export_arg",
     "build_srun_command",
     "default_cache_root",
     "parse_overlay_spec",

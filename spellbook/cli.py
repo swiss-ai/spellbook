@@ -65,6 +65,17 @@ def _add_resource_flags(parser: argparse.ArgumentParser, *, default_time: str = 
         default="ritom",
         help="Where JIT/compiler caches live (ritom for warm reuse, tmp for isolated per-job RAM).",
     )
+    parser.add_argument(
+        "--pass-env",
+        action="append",
+        default=[],
+        help="Explicitly forward a host env var name (e.g. HF_TOKEN, WANDB_API_KEY; repeatable).",
+    )
+    parser.add_argument(
+        "--inherit-env",
+        action="store_true",
+        help="Inherit the full login-shell environment instead of isolating with --export=NONE.",
+    )
 
 
 def _resources_from_args(args: argparse.Namespace) -> Resources:
@@ -84,6 +95,8 @@ def _resources_from_args(args: argparse.Namespace) -> Resources:
         env=None if args.no_container else args.env,
         extra_mounts=list(args.mount),
         jit_cache=jit_cache,
+        pass_env=list(args.pass_env),
+        inherit_env=bool(args.inherit_env),
     )
 
 
@@ -245,6 +258,12 @@ def _cmd_submit(args: argparse.Namespace) -> int:
 
     results: list[dict[str, Any]] = []
     for run in runs:
+        if args.pass_env:
+            for key in args.pass_env:
+                if key not in run.resources.pass_env:
+                    run.resources.pass_env.append(key)
+        if args.inherit_env:
+            run.resources.inherit_env = True
         res = run.submit(
             store,
             dry_run=args.dry_run,
@@ -398,6 +417,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Add Slurm afterok dependency on a run hash or Slurm job ID (repeatable).",
+    )
+    p_submit.add_argument(
+        "--pass-env",
+        action="append",
+        default=[],
+        help="Explicitly forward a host env var name (e.g. HF_TOKEN, WANDB_API_KEY; repeatable).",
+    )
+    p_submit.add_argument(
+        "--inherit-env",
+        action="store_true",
+        help="Inherit the full login-shell environment instead of isolating with --export=NONE.",
     )
     p_submit.add_argument("--json", action="store_true")
     p_submit.set_defaults(func=_cmd_submit)

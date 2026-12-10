@@ -245,11 +245,13 @@ class Step:
             steps_dir.mkdir(parents=True, exist_ok=True)
             path = steps_dir / f"{self.name}.py"
             path.write_text(self.python)
-            return ["python3", str(path)]
+            py = sys.executable if self.host else "python3"
+            return [py, str(path)]
         if self.script is not None:
             script_path = Path(str(self.script))
             if script_path.suffix == ".py":
-                return ["python3", str(script_path)]
+                py = sys.executable if self.host else "python3"
+                return [py, str(script_path)]
             return ["bash", str(script_path)]
         raise AssertionError("Unreachable step payload state")
 

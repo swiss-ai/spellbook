@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,88 @@ from spellbook.runner.edf import (
 from spellbook.runner.hooks import Hook
 from spellbook.runner.shims import RayShim
 from spellbook.runner.step import Step
+
+# Minimal safe host variables required by Slurm and Pyxis/Enroot on Alps.
+# Login-shell Python/CUDA/NCCL/editor/agent variables are deliberately excluded.
+DEFAULT_HOST_ENV_ALLOWLIST: tuple[str, ...] = (
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "SCRATCH",
+    "RITOM",
+    "STORE",
+    "PROJECT",
+    "TMPDIR",
+    "EDF_IMAGESTORE",
+    "ENROOT_CACHE_PATH",
+    "PWD",
+)
+
+CLEAN_SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+
+def build_clean_host_env(
+    *,
+    source: Mapping[str, str] | None = None,
+    pass_env: Sequence[str] = (),
+    extra: Mapping[str, str] | None = None,
+    keep_slurm: bool = True,
+    inherit_env: bool = False,
+    include_venv_bin: bool = False,
+) -> dict[str, str]:
+    """Build a scrubbed host environment that blocks login-shell variable leakage.
+
+    Always drops ``SLURM_EXPORT_ENV`` so inner ``srun`` invocations do not inherit
+    ``--export=NONE`` from ``sbatch``.
+    """
+    src = os.environ if source is None else source
+    if inherit_env:
+        out = dict(src)
+        out.pop("SLURM_EXPORT_ENV", None)
+        if extra:
+            out.update(extra)
+        return out
+
+    allowed = set(DEFAULT_HOST_ENV_ALLOWLIST) | {str(k) for k in pass_env}
+    out: dict[str, str] = {}
+    for key, val in src.items():
+        if key == "SLURM_EXPORT_ENV":
+            continue
+        if key in allowed or (keep_slurm and key.startswith("SLURM_")):
+            out[key] = val
+
+    if include_venv_bin:
+        venv_bin = str(Path(sys.executable).parent)
+        out["PATH"] = f"{venv_bin}:{CLEAN_SYSTEM_PATH}"
+    else:
+        out["PATH"] = CLEAN_SYSTEM_PATH
+    out.setdefault("PWD", os.getcwd())
+    if extra:
+        out.update(extra)
+    return out
+
+
+def build_sbatch_export_arg(
+    resources: Resources,
+    *,
+    source: Mapping[str, str] | None = None,
+) -> str | None:
+    """Build ``--export=...`` for ``sbatch`` (``None`` when ``inherit_env=True``)."""
+    if resources.inherit_env:
+        return None
+    src = os.environ if source is None else source
+    seen: set[str] = set()
+    keys: list[str] = []
+    for k in (*DEFAULT_HOST_ENV_ALLOWLIST, *resources.pass_env):
+        if k in src and k not in seen:
+            seen.add(k)
+            keys.append(k)
+    return "NONE," + ",".join(keys) if keys else "NONE"
 
 
 def default_scratch_tmp(subdir: str) -> Path:
@@ -61,6 +144,8 @@ class Resources:
     env: str | Path | None = DEFAULT_EDF
     extra_mounts: list[str] = dataclasses.field(default_factory=list)
     jit_cache: JitCacheMode = "ritom"
+    pass_env: list[str] = dataclasses.field(default_factory=list)
+    inherit_env: bool = False
     sbatch_args: list[str] = dataclasses.field(default_factory=list)
     srun_args: list[str] = dataclasses.field(default_factory=list)
 
@@ -108,6 +193,8 @@ class Resources:
             "env": str(self.env) if self.env is not None else None,
             "extra_mounts": list(self.extra_mounts),
             "jit_cache": self.jit_cache,
+            "pass_env": list(self.pass_env),
+            "inherit_env": self.inherit_env,
             "sbatch_args": list(self.sbatch_args),
             "srun_args": list(self.srun_args),
         }
@@ -131,6 +218,8 @@ class Resources:
             env=data.get("env"),
             extra_mounts=list(data.get("extra_mounts", [])),
             jit_cache=data.get("jit_cache", "ritom"),
+            pass_env=list(data.get("pass_env", [])),
+            inherit_env=bool(data.get("inherit_env", False)),
             sbatch_args=list(data.get("sbatch_args", [])),
             srun_args=list(data.get("srun_args", [])),
         )
@@ -208,14 +297,16 @@ def build_srun_command(
     if resources.network:
         cmd.append(f"--network={resources.network}")
 
+    extra_srun = [*resources.srun_args, *(step.srun_args if step is not None else [])]
+    if not any(arg == "--export" or arg.startswith("--export=") for arg in extra_srun):
+        cmd.append("--export=ALL")
+
     cmd.append("-l")
 
     if use_container and edf_path is not None:
         cmd.append(f"--environment={edf_path}")
 
-    cmd.extend(resources.srun_args)
-    if step is not None:
-        cmd.extend(step.srun_args)
+    cmd.extend(extra_srun)
 
     cmd.extend(payload)
     return cmd
@@ -302,6 +393,10 @@ class Job:
             flags.append(f"--reservation={res.reservation}")
         if res.exclude:
             flags.append(f"--exclude={res.exclude}")
+        if not res.inherit_env and not any(
+            a == "--export" or a.startswith("--export=") for a in res.sbatch_args
+        ):
+            flags.append("--export=NONE")
         for hook in self.hooks:
             flags.extend(hook.sbatch_flags(self))
         flags.extend(res.sbatch_args)
@@ -350,9 +445,25 @@ class Job:
             "",
             "set -euo pipefail",
             "ulimit -c 0",
+            "unset SLURM_EXPORT_ENV",
             "",
-            f"export SB_RUN_DIR={shlex.quote(str(target_dir))}",
         ]
+        if not self.resources.inherit_env:
+            flat_host_step = not self.needs_batch_runner() and self.steps[0].host
+            clean_path = (
+                f"{Path(sys.executable).parent}:{CLEAN_SYSTEM_PATH}"
+                if flat_host_step
+                else CLEAN_SYSTEM_PATH
+            )
+            lines.append(f"export PATH={shlex.quote(clean_path)}")
+            lines.append('export PWD="${PWD:-$(pwd)}"')
+            if os.environ.get("SCRATCH"):
+                lines.append(f'export SCRATCH="${{SCRATCH:-{os.environ["SCRATCH"]}}}"')
+            if os.environ.get("EDF_IMAGESTORE"):
+                lines.append(
+                    f'export EDF_IMAGESTORE="${{EDF_IMAGESTORE:-{os.environ["EDF_IMAGESTORE"]}}}"'
+                )
+        lines.append(f"export SB_RUN_DIR={shlex.quote(str(target_dir))}")
         if edf_path is not None:
             lines.append(f"export SB_EDF={shlex.quote(str(edf_path))}")
         for input_name, input_val in sorted(self.inputs.items()):
@@ -414,6 +525,12 @@ class Job:
         """Render ``launch.sh`` and submit it via ``sbatch --parsable``."""
         launch_path = self.render(run_dir=run_dir)
         sbatch_cmd = ["sbatch", "--parsable"]
+        if not any(
+            a == "--export" or a.startswith("--export=") for a in self.resources.sbatch_args
+        ):
+            export_arg = build_sbatch_export_arg(self.resources)
+            if export_arg is not None:
+                sbatch_cmd.append(f"--export={export_arg}")
         if after_job_ids:
             dep = ":".join(after_job_ids)
             sbatch_cmd.append(f"--dependency=afterok:{dep}")
@@ -507,13 +624,15 @@ def run_ephemeral(
             "command": srun_cmd,
         }
 
-    proc_env = dict(os.environ)
-    for k, v in build_cache_env(
-        jit_cache=res.jit_cache, job_tag=alloc_job_id or str(os.getpid())
-    ).items():
-        proc_env.setdefault(k, v)
+    extra_env = build_cache_env(jit_cache=res.jit_cache, job_tag=alloc_job_id or str(os.getpid()))
     if env:
-        proc_env.update(env)
+        extra_env.update(env)
+    proc_env = build_clean_host_env(
+        pass_env=res.pass_env,
+        extra=extra_env,
+        keep_slurm=(alloc_job_id is None),
+        inherit_env=res.inherit_env,
+    )
 
     log_path: Path | None = None
     start = time.monotonic()
@@ -607,6 +726,10 @@ def alloc_start(
         sbatch_cmd.append(f"--reservation={res.reservation}")
     if res.exclude:
         sbatch_cmd.append(f"--exclude={res.exclude}")
+    if not res.inherit_env and not any(
+        a == "--export" or a.startswith("--export=") for a in res.sbatch_args
+    ):
+        sbatch_cmd.append("--export=NONE")
     sbatch_cmd.extend(res.sbatch_args)
     sbatch_cmd += ["--wrap", "sleep infinity"]
 

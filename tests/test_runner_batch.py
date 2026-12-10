@@ -65,6 +65,52 @@ def test_run_batch_sequential_host_bash_steps_and_manifest_tracker(
     assert manifest["jobs"][0]["exit_code"] == 0
 
 
+def test_run_batch_scrubs_leaked_shell_vars_and_forwards_pass_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LEAKED_LOGIN_VAR", "dirty")
+    monkeypatch.setenv("VIRTUAL_ENV", "/tmp/login-venv")
+    monkeypatch.setenv("SLURM_EXPORT_ENV", "NONE")
+    monkeypatch.setenv("ALLOWED_SECRET", "kept-secret")
+    monkeypatch.delenv("SLURM_NODELIST", raising=False)
+
+    out_json = tmp_path / "env_probe.json"
+    job = Job(
+        name="scrub-check",
+        steps=[
+            Step(
+                "probe",
+                host=True,
+                python=f"""
+                    import json, os
+                    from pathlib import Path
+                    Path({str(out_json)!r}).write_text(json.dumps({{
+                        "leaked": os.environ.get("LEAKED_LOGIN_VAR"),
+                        "venv": os.environ.get("VIRTUAL_ENV"),
+                        "slurm_export": os.environ.get("SLURM_EXPORT_ENV"),
+                        "allowed": os.environ.get("ALLOWED_SECRET"),
+                        "declared": os.environ.get("DECLARED_VAR"),
+                    }}))
+                """,
+            )
+        ],
+        resources=Resources(env=None, pass_env=["ALLOWED_SECRET"]),
+        env={"DECLARED_VAR": "yes"},
+    )
+    run_dir = tmp_path / "run-scrub"
+    job.render(run_dir=run_dir)
+    rc = run_batch(run_dir / "job.json")
+    assert rc == 0
+    seen = json.loads(out_json.read_text())
+    assert seen == {
+        "leaked": None,
+        "venv": None,
+        "slurm_export": None,
+        "allowed": "kept-secret",
+        "declared": "yes",
+    }
+
+
 def test_run_batch_loads_user_defined_hook_and_fn_from_external_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
