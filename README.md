@@ -108,8 +108,8 @@ Pass any alias or `.toml` path to `Resources(env=...)` or `--env`:
 
 | Alias | EDF | Image | Default for |
 |---|---|---|---|
-| `megatron` (default) | [`containers/megatron/apertus2-megatron.toml`](containers/megatron/apertus2-megatron.toml) | `apertus-2-megatron:alps7-dev-2ad6438...` | `Resources()`, `megatron.train`, `bridge.export_hf`, `sb run` |
-| `nemo-rl`, `nemorl` | [`containers/nemo-rl/nemo-rl-alps7.toml`](containers/nemo-rl/nemo-rl-alps7.toml) | `nemo-rl-cuda:alps7-dev-62e3c495...` | `nemorl.train` |
+| `megatron` (default) | [`containers/megatron/apertus2-megatron.toml`](containers/megatron/apertus2-megatron.toml) | `apertus-2-megatron:alps7-dev-2ad6438...` | `Resources()`, `megatron.train`, `sb run` |
+| `nemo-rl`, `nemorl` | [`containers/nemo-rl/nemo-rl-alps7.toml`](containers/nemo-rl/nemo-rl-alps7.toml) | `nemo-rl-cuda:alps7-dev-62e3c495...` | `nemorl.train`, `bridge.export_hf`, `bridge.import_hf` |
 | `vllm` | [`containers/vllm/vllm-alps7.toml`](containers/vllm/vllm-alps7.toml) | `vllm-cuda:alps7-dev` (vLLM `0.31.0`, Torch `2.13`) | `vllm.serve`, `vllm.serve_pd`, `lm_eval.evaluate` |
 | `megachonk` | `/capstor/.../alps-pytorch2512-megachonk.toml` | Local PyTorch 25.12 + TE 2.17 sqsh | Optional |
 
@@ -162,7 +162,7 @@ Use `--plan` to validate without contacting W&B and `--refresh` to bypass cached
 - [`examples/README.md`](examples/README.md) — Runnable v2 quickstarts (Megatron, NeMo-RL, vLLM + lm-eval, checkpoint watcher)
 - [`containers/README.md`](containers/README.md) — Bundled Alps EDFs, cache layout, and custom image builds
 - [`evals/README.md`](evals/README.md) — vLLM / lm-eval workflows, `sb watch`, and legacy eval launchers
-- [`tools/README.md`](tools/README.md) — Inference servers/client, Bridge checkpoint export, checkpoint merging, NeMo Gym prep
+- [`tools/README.md`](tools/README.md) — Inference servers/client, `swiss-ai/hfconverter` checkpoint conversion, checkpoint merging, NeMo Gym prep
 - [`AGENTS.md`](AGENTS.md) — Coding agent conventions for this repository
 
 ## Legacy v1 CLI (`main.py`)

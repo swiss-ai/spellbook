@@ -378,7 +378,7 @@ class Run:
                 else:
                     input_refs[key] = str(raw_val)
                     input_paths[key] = str(raw_val)
-            if self.mount_inputs_ro:
+            if self.mount_inputs_ro and input_paths[key].startswith("/"):
                 p = input_paths[key]
                 mount_spec = f"{p}:{p}:ro"
                 if mount_spec not in extra_mounts:

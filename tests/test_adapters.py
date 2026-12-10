@@ -62,20 +62,29 @@ def test_end_to_end_hash_connected_lifecycle_across_all_adapters(tmp_path: Path)
     assert p_tp4.hashes.semantic == p_base.hashes.semantic
     assert p_tp4.hashes.exec != p_base.hashes.exec
 
-    # 2. Bridge HF export linked to upstream Megatron checkpoint by hash@step
+    # 2. Bridge HF export (via swiss-ai/hfconverter) linked to upstream Megatron checkpoint
     export = bridge.export_hf(
         "export-5k",
         source=f"{p_base.run_id}@5000",
-        hf_model="/capstor/hf/apertus-8b-ref",
+        hf_reference="/capstor/hf/apertus-8b-ref",
+        hfconverter="/opt/hfconverter",
         tp=1,
         pp=1,
         ep=4,
+        model_overrides={"linear_attn_a_log_per_channel": True},
         resources=Resources(nodes=1, gpus_per_node=4, env=edf),
     )
     p_exp = export.prepare(store)
     assert p_exp.manifest["input_refs"]["checkpoint"] == f"{p_base.run_id}@5000"
     assert p_exp.manifest["inputs"]["checkpoint"].endswith("iter_0005000")
+    assert p_exp.manifest["inputs"]["reference"] == "/capstor/hf/apertus-8b-ref"
     assert p_exp.manifest["artifacts"]["hf"] == str(p_exp.run_dir / "outputs" / "hf")
+    exp_script = (p_exp.run_dir / "steps" / "export.sh").read_text()
+    assert "/opt/hfconverter/convert_checkpoint.py export" in exp_script
+    assert '"$SB_INPUT_CHECKPOINT" "$SB_INPUT_REFERENCE" "$SB_RUN_DIR/outputs/hf"' in exp_script
+    assert "--megatron-root /opt/megatron-lm --bridge-root /opt/megatron-bridge" in exp_script
+    assert "--model-override linear_attn_a_log_per_channel=true" in exp_script
+    assert "HF_HUB_OFFLINE=1" in exp_script
 
     # 3. lm-eval linked to Bridge export by hash (resolves outputs/hf automatically!)
     ev = lm_eval.evaluate(
@@ -179,8 +188,16 @@ def test_vllm_serve_pd_builds_coordinated_three_step_group(tmp_path: Path) -> No
 def test_adapter_validation_errors() -> None:
     with pytest.raises(ValueError, match="tp \\* pp"):
         vllm.serve("bad-pp", model="/m", tp=2, pp=2, resources=Resources(nodes=2, gpus_per_node=4))
-    with pytest.raises(ValueError, match="tp \\* pp \\* ep"):
-        bridge.export_hf("bad-ep", source="/ckpt", hf_model="/hf", tp=2, pp=2, ep=4)
+    with pytest.raises(ValueError, match="pp \\* lcm"):
+        bridge.export_hf(
+            "bad-ep",
+            source="/ckpt",
+            hf_reference="/hf",
+            hfconverter="/opt/hfconverter",
+            tp=2,
+            pp=2,
+            ep=4,
+        )
     with pytest.raises(ValueError, match="at least one task"):
         lm_eval.evaluate("bad-eval", tasks=[], model="/m")
 
@@ -262,3 +279,73 @@ def test_vllm_and_lm_eval_defaults_and_endpoint_mode(tmp_path: Path) -> None:
         install=None,
     ).prepare(store)
     assert "pip install" not in (ev_no_install.run_dir / "steps" / "eval.sh").read_text()
+
+
+def test_bridge_hfconverter_export_and_import_defaults(tmp_path: Path) -> None:
+    store = Store(tmp_path / "store")
+
+    # Default export_hf attaches swiss-ai/hfconverter@main overlay and nemo-rl EDF.
+    default_export = bridge.export_hf(
+        "default-exp",
+        source="/capstor/ckpt/iter_0001000",
+        hf_reference="/capstor/hf/ref",
+        tp=2,
+        pp=1,
+        ep=2,
+        etp=1,
+        dtype="bfloat16",
+        converter_script="check_apertus2_export_keys.py",
+        cpu_memory_nodes="0,1,2,3",
+        resources=Resources(nodes=1, gpus_per_node=2, env="nemo-rl"),
+    )
+    assert len(default_export.overlays) == 1
+    assert default_export.overlays[0].name == "hfconverter"
+    assert default_export.overlays[0].repo == bridge.SWISSAI_HFCONVERTER_REPO
+    assert default_export.overlays[0].ref == "main"
+    assert default_export.spec["dtype"] == "bf16"
+    assert default_export.steps is not None
+    shim = default_export.steps[0].rank_shim
+    assert isinstance(shim, TorchDistShim)
+    assert shim.numa_bind is True
+    assert shim.numa_membind == "0,1,2,3"
+    assert "/opt/hfconverter/check_apertus2_export_keys.py export" in (
+        default_export.steps[0].bash or ""
+    )
+
+    # import_hf supports both Hub model IDs (online, no :ro mount) and local dirs (offline, :ro).
+    hub_import = bridge.import_hf(
+        "import-glm",
+        hf_model="zai-org/GLM-4.5",
+        hf_revision="cbb2c7cfb52fa128a9660cb1a7a78e017899e115",
+        hfconverter="/opt/hfconverter",
+        tp=2,
+        pp=1,
+        ep=4,
+        etp=1,
+        resources=Resources(nodes=1, gpus_per_node=4, env="nemo-rl"),
+    ).prepare(store)
+    assert hub_import.manifest["env"]["path"].endswith("containers/nemo-rl/nemo-rl-alps7.toml")
+    assert hub_import.manifest["artifacts"]["megatron"] == str(
+        hub_import.run_dir / "outputs" / "megatron"
+    )
+    assert not any("zai-org/GLM-4.5" in m for m in hub_import.job.resources.extra_mounts)
+    hub_script = (hub_import.run_dir / "steps" / "import.sh").read_text()
+    assert "/opt/hfconverter/convert_checkpoint.py import" in hub_script
+    assert "HF_HUB_OFFLINE=0" in hub_script
+    assert "--hf-revision cbb2c7cfb52fa128a9660cb1a7a78e017899e115" in hub_script
+
+    local_import = bridge.import_hf(
+        "import-local",
+        hf_model="/capstor/hf/local-model",
+        hfconverter="/opt/hfconverter",
+        tp=1,
+        pp=1,
+        ep=4,
+        resources=Resources(nodes=1, gpus_per_node=4, env="nemo-rl"),
+    ).prepare(store)
+    assert (
+        "/capstor/hf/local-model:/capstor/hf/local-model:ro"
+        in local_import.job.resources.extra_mounts
+    )
+    local_script = (local_import.run_dir / "steps" / "import.sh").read_text()
+    assert "HF_HUB_OFFLINE=1" in local_script

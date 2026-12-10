@@ -27,15 +27,15 @@ HF_REFERENCE = os.environ.get("HF_REFERENCE_MODEL", "Qwen/Qwen3-0.6B")
 
 
 def on_checkpoint(ckpt_ref: str, step: int) -> list[Run]:
-    """Export each Megatron checkpoint with Bridge, then evaluate with vLLM + lm-eval."""
+    """Export each Megatron checkpoint via swiss-ai/hfconverter, then evaluate with vLLM + lm-eval."""
     export = bridge.export_hf(
         f"export-step-{step}",
         source=ckpt_ref,
-        hf_model=HF_REFERENCE,
+        hf_reference=HF_REFERENCE,
         tp=1,
         pp=1,
         ep=1,
-        resources=Resources(nodes=1, gpus_per_node=1, time="00:20:00"),
+        resources=Resources(nodes=1, gpus_per_node=1, time="00:20:00", env="nemo-rl"),
         hooks=[Vetnode()],
     )
     ev = lm_eval.evaluate(

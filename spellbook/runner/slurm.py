@@ -612,7 +612,7 @@ def run_ephemeral(
 ) -> dict[str, Any]:
     """Run a throwaway ``srun`` command (Layer 1 only — zero experiment-store clutter)."""
     res = resources or Resources()
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d-%H%M%S")
     ephemeral_dir = default_scratch_tmp("sb-ephemeral")
     edf_path: Path | None = None
     if res.env is not None:

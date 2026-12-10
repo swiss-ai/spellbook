@@ -107,6 +107,7 @@ class TorchDistShim:
     """Normalize Slurm rank env vars, optional NUMA bind, per-rank /tmp caches, nsys, and debugpy."""
 
     numa_bind: bool = False
+    numa_membind: str | None = None
     tmp_cache: bool = False
     master_port: int = 29500
     nsys: NsysProfile | None = None
@@ -116,6 +117,7 @@ class TorchDistShim:
         return {
             "kind": "torch_dist",
             "numa_bind": self.numa_bind,
+            "numa_membind": self.numa_membind,
             "tmp_cache": self.tmp_cache,
             "master_port": self.master_port,
             "nsys": self.nsys.to_dict() if self.nsys is not None else None,
@@ -148,6 +150,8 @@ os.environ.setdefault("MASTER_PORT", "{self.master_port}")
 if {self.tmp_cache!r}:
     rank_tmp = f"/tmp/sb-cache-{{job_id}}-r{{local_rank}}"
     for env_key, subdir in (
+        ("TMPDIR", "tmp"),
+        ("HF_MODULES_CACHE", "hf_modules"),
         ("CUDA_CACHE_PATH", "cuda"),
         ("TRITON_CACHE_DIR", "triton"),
         ("TRITON_HOME", "triton-home"),
@@ -220,8 +224,10 @@ if nsys_cfg is not None:
             nsys_cmd += [*nsys_cfg["extra_args"], "-o", out_prefix]
         cmd = [*nsys_cmd, *cmd]
 
+numa_membind = {self.numa_membind!r}
 if {self.numa_bind!r} and shutil.which("numactl"):
-    cmd = ["numactl", f"--cpunodebind={{local_rank}}", f"--membind={{local_rank}}", *cmd]
+    membind = numa_membind if numa_membind is not None else local_rank
+    cmd = ["numactl", f"--cpunodebind={{local_rank}}", f"--membind={{membind}}", *cmd]
 
 os.execvp(cmd[0], cmd)
 '''
@@ -509,6 +515,7 @@ def shim_from_dict(data: dict[str, Any] | None) -> RankShim | None:
     if kind == "torch_dist":
         return TorchDistShim(
             numa_bind=bool(data.get("numa_bind", False)),
+            numa_membind=data.get("numa_membind"),
             tmp_cache=bool(data.get("tmp_cache", False)),
             master_port=int(data.get("master_port", 29500)),
             nsys=NsysProfile.from_dict(data.get("nsys")),
