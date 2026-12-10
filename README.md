@@ -67,7 +67,7 @@ In Python, `Job`, `Step`, `Resources`, `Hook` (`ManifestTracker`, `AutoRequeue`,
 
 - One `Step` covers container `srun` commands, inline `bash`/`python`, external scripts, and `host=True` batch-node bash or Python callables (`fn=my_fn`).
 - Simple single-step jobs with no hooks render a flat `launch.sh` (`exec srun ...` or `exec bash ...`); hooked or multi-step jobs run through `sb _batch` on the compute host node.
-- Login-shell environments are isolated by default (`--export=NONE` on `sbatch` plus a scrubbed host env on `sb run` / `sb _batch`), blocking accidental `VIRTUAL_ENV`, `PYTHONPATH`, `LD_PRELOAD`, or stray `NCCL_*`/`FI_*` leaks; opt in explicitly via `Resources(pass_env=["HF_TOKEN", "WANDB_API_KEY"])` or `--pass-env` (secrets are forwarded by Slurm and never written to disk), or `inherit_env=True` / `--inherit-env`.
+- Login-shell environments are isolated by default (`--export=NONE` on `sbatch` plus a scrubbed host env on `sb run` / `sb _batch`), blocking accidental `VIRTUAL_ENV`, `PYTHONPATH`, `LD_PRELOAD`, or stray `NCCL_*`/`FI_*` leaks; customize the base list via `Resources(env_allowlist=[...])` / `--env-allowlist`, add vars via `Resources(pass_env=["HF_TOKEN", "WANDB_API_KEY"])` / `--pass-env` (secrets are forwarded by Slurm and never written to disk), or opt out with `inherit_env=True` / `--inherit-env`.
 - Base EDF `.toml` files preserve their `[annotations]` verbatim when merging extra mounts or cache settings (`jit_cache="ritom" | "tmp"`).
 - Tracked `Run`s compute all three hashes (`semantic`, `exec`, `full`) with configurable `strictness`, link separate downstream runs via `inputs={"model": "<hash>@5000"}`, and support fail-fast `SourceOverlay` checkouts + `.patch` files:
 

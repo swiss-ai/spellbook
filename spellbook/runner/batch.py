@@ -124,6 +124,7 @@ class BatchContext:
         if extra:
             declared.update(extra)
         return build_clean_host_env(
+            allowlist=self.job.resources.env_allowlist,
             pass_env=self.job.resources.pass_env,
             extra=declared,
             keep_slurm=True,

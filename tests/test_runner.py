@@ -436,3 +436,22 @@ def test_clean_env_isolation_blocks_leaks_and_keeps_secrets_off_disk(
 
     # inherit_env=True disables --export=NONE isolation
     assert build_sbatch_export_arg(Resources(inherit_env=True)) is None
+
+    # Custom env_allowlist replaces DEFAULT_HOST_ENV_ALLOWLIST (including shrinking or emptying it).
+    monkeypatch.setenv("SCRATCH", "/ritom/scratch/cscs/alice")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    strict_res = Resources(env_allowlist=["HOME", "USER"], pass_env=["HF_TOKEN"])
+    assert Resources.from_dict(strict_res.to_dict()).env_allowlist == ["HOME", "USER"]
+    strict_env = build_clean_host_env(
+        allowlist=strict_res.env_allowlist, pass_env=strict_res.pass_env
+    )
+    assert "TERM" not in strict_env
+    assert "SCRATCH" not in strict_env
+    assert "PWD" not in strict_env
+    assert strict_env["HF_TOKEN"] == "hf_super_secret_token"
+    strict_export = build_sbatch_export_arg(strict_res)
+    assert strict_export is not None
+    assert "TERM" not in strict_export
+    assert "SCRATCH" not in strict_export
+    assert "HF_TOKEN" in strict_export
+    assert build_sbatch_export_arg(Resources(env_allowlist=[])) == "NONE"

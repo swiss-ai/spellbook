@@ -51,6 +51,7 @@ CLEAN_SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
 def build_clean_host_env(
     *,
     source: Mapping[str, str] | None = None,
+    allowlist: Sequence[str] | None = None,
     pass_env: Sequence[str] = (),
     extra: Mapping[str, str] | None = None,
     keep_slurm: bool = True,
@@ -70,7 +71,8 @@ def build_clean_host_env(
             out.update(extra)
         return out
 
-    allowed = set(DEFAULT_HOST_ENV_ALLOWLIST) | {str(k) for k in pass_env}
+    base_allow = DEFAULT_HOST_ENV_ALLOWLIST if allowlist is None else allowlist
+    allowed = {str(k) for k in base_allow} | {str(k) for k in pass_env}
     out: dict[str, str] = {}
     for key, val in src.items():
         if key == "SLURM_EXPORT_ENV":
@@ -83,7 +85,8 @@ def build_clean_host_env(
         out["PATH"] = f"{venv_bin}:{CLEAN_SYSTEM_PATH}"
     else:
         out["PATH"] = CLEAN_SYSTEM_PATH
-    out.setdefault("PWD", os.getcwd())
+    if "PWD" in allowed:
+        out.setdefault("PWD", os.getcwd())
     if extra:
         out.update(extra)
     return out
@@ -98,9 +101,12 @@ def build_sbatch_export_arg(
     if resources.inherit_env:
         return None
     src = os.environ if source is None else source
+    base_allow = (
+        DEFAULT_HOST_ENV_ALLOWLIST if resources.env_allowlist is None else resources.env_allowlist
+    )
     seen: set[str] = set()
     keys: list[str] = []
-    for k in (*DEFAULT_HOST_ENV_ALLOWLIST, *resources.pass_env):
+    for k in (*base_allow, *resources.pass_env):
         if k in src and k not in seen:
             seen.add(k)
             keys.append(k)
@@ -144,6 +150,7 @@ class Resources:
     env: str | Path | None = DEFAULT_EDF
     extra_mounts: list[str] = dataclasses.field(default_factory=list)
     jit_cache: JitCacheMode = "ritom"
+    env_allowlist: list[str] | None = None
     pass_env: list[str] = dataclasses.field(default_factory=list)
     inherit_env: bool = False
     sbatch_args: list[str] = dataclasses.field(default_factory=list)
@@ -193,6 +200,7 @@ class Resources:
             "env": str(self.env) if self.env is not None else None,
             "extra_mounts": list(self.extra_mounts),
             "jit_cache": self.jit_cache,
+            "env_allowlist": list(self.env_allowlist) if self.env_allowlist is not None else None,
             "pass_env": list(self.pass_env),
             "inherit_env": self.inherit_env,
             "sbatch_args": list(self.sbatch_args),
@@ -201,6 +209,7 @@ class Resources:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Resources:
+        raw_allowlist = data.get("env_allowlist")
         return cls(
             account=data.get("account"),
             partition=data.get("partition"),
@@ -218,6 +227,7 @@ class Resources:
             env=data.get("env"),
             extra_mounts=list(data.get("extra_mounts", [])),
             jit_cache=data.get("jit_cache", "ritom"),
+            env_allowlist=list(raw_allowlist) if raw_allowlist is not None else None,
             pass_env=list(data.get("pass_env", [])),
             inherit_env=bool(data.get("inherit_env", False)),
             sbatch_args=list(data.get("sbatch_args", [])),
@@ -449,6 +459,11 @@ class Job:
             "",
         ]
         if not self.resources.inherit_env:
+            effective_allow = set(
+                DEFAULT_HOST_ENV_ALLOWLIST
+                if self.resources.env_allowlist is None
+                else self.resources.env_allowlist
+            ) | set(self.resources.pass_env)
             flat_host_step = not self.needs_batch_runner() and self.steps[0].host
             clean_path = (
                 f"{Path(sys.executable).parent}:{CLEAN_SYSTEM_PATH}"
@@ -456,10 +471,11 @@ class Job:
                 else CLEAN_SYSTEM_PATH
             )
             lines.append(f"export PATH={shlex.quote(clean_path)}")
-            lines.append('export PWD="${PWD:-$(pwd)}"')
-            if os.environ.get("SCRATCH"):
+            if "PWD" in effective_allow:
+                lines.append('export PWD="${PWD:-$(pwd)}"')
+            if "SCRATCH" in effective_allow and os.environ.get("SCRATCH"):
                 lines.append(f'export SCRATCH="${{SCRATCH:-{os.environ["SCRATCH"]}}}"')
-            if os.environ.get("EDF_IMAGESTORE"):
+            if "EDF_IMAGESTORE" in effective_allow and os.environ.get("EDF_IMAGESTORE"):
                 lines.append(
                     f'export EDF_IMAGESTORE="${{EDF_IMAGESTORE:-{os.environ["EDF_IMAGESTORE"]}}}"'
                 )
@@ -628,6 +644,7 @@ def run_ephemeral(
     if env:
         extra_env.update(env)
     proc_env = build_clean_host_env(
+        allowlist=res.env_allowlist,
         pass_env=res.pass_env,
         extra=extra_env,
         keep_slurm=(alloc_job_id is None),

@@ -66,6 +66,11 @@ def _add_resource_flags(parser: argparse.ArgumentParser, *, default_time: str = 
         help="Where JIT/compiler caches live (ritom for warm reuse, tmp for isolated per-job RAM).",
     )
     parser.add_argument(
+        "--env-allowlist",
+        default=None,
+        help="Comma-separated host env allowlist replacing DEFAULT_HOST_ENV_ALLOWLIST (empty '' for none).",
+    )
+    parser.add_argument(
         "--pass-env",
         action="append",
         default=[],
@@ -76,6 +81,12 @@ def _add_resource_flags(parser: argparse.ArgumentParser, *, default_time: str = 
         action="store_true",
         help="Inherit the full login-shell environment instead of isolating with --export=NONE.",
     )
+
+
+def _parse_allowlist(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    return [tok.strip() for tok in raw.split(",") if tok.strip()]
 
 
 def _resources_from_args(args: argparse.Namespace) -> Resources:
@@ -95,6 +106,7 @@ def _resources_from_args(args: argparse.Namespace) -> Resources:
         env=None if args.no_container else args.env,
         extra_mounts=list(args.mount),
         jit_cache=jit_cache,
+        env_allowlist=_parse_allowlist(args.env_allowlist),
         pass_env=list(args.pass_env),
         inherit_env=bool(args.inherit_env),
     )
@@ -257,7 +269,10 @@ def _cmd_submit(args: argparse.Namespace) -> int:
             return 2
 
     results: list[dict[str, Any]] = []
+    cli_allowlist = _parse_allowlist(args.env_allowlist)
     for run in runs:
+        if cli_allowlist is not None:
+            run.resources.env_allowlist = list(cli_allowlist)
         if args.pass_env:
             for key in args.pass_env:
                 if key not in run.resources.pass_env:
@@ -417,6 +432,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Add Slurm afterok dependency on a run hash or Slurm job ID (repeatable).",
+    )
+    p_submit.add_argument(
+        "--env-allowlist",
+        default=None,
+        help="Comma-separated host env allowlist replacing DEFAULT_HOST_ENV_ALLOWLIST (empty '' for none).",
     )
     p_submit.add_argument(
         "--pass-env",
