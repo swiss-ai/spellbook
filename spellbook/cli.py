@@ -583,11 +583,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bypass the hash cache and submit even if already completed or active.",
     )
     p_submit.add_argument(
-        "--skip-done",
-        action="store_true",
-        help="Deprecated compatibility flag (completed/active runs are now cached by default; use --force to bypass).",
-    )
-    p_submit.add_argument(
         "--after",
         action="append",
         default=[],

@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import dataclasses
-import datetime
 import hashlib
 import json
 import os
 import re
 import shutil
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -22,8 +20,10 @@ from spellbook.runner.step import Step
 from spellbook.schema import (
     MANIFEST_SCHEMA_VERSION,
     atomic_write_json,
+    git_output,
     migrate_job,
     migrate_manifest,
+    now_iso,
     stamp_schema,
 )
 from spellbook.store.cache import CacheState, find_cached_state
@@ -41,56 +41,37 @@ def _slugify(name: str) -> str:
     return slug or "run"
 
 
-def _now_iso() -> str:
-    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def _git_probe(directory: Path, args: list[str]) -> str | None:
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(directory), *args],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return None
-    if res.returncode != 0:
-        return None
-    return res.stdout.strip()
-
-
 def snapshot_source_file(source_file: Path, dest_dir: Path) -> dict[str, Any]:
     """Copy an originating experiment script into ``dest_dir`` and record provenance."""
     resolved = source_file.expanduser().resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
     snapshot_path = dest_dir / resolved.name
     shutil.copy2(resolved, snapshot_path)
-    digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    with resolved.open("rb") as fh:
+        digest = hashlib.file_digest(fh, "sha256").hexdigest()
 
     meta: dict[str, Any] = {
         "original_path": str(resolved),
         "snapshot_path": str(snapshot_path),
         "sha256": digest,
     }
-    repo_root = _git_probe(resolved.parent, ["rev-parse", "--show-toplevel"])
+    repo_root = git_output(resolved.parent, ["rev-parse", "--show-toplevel"])
     if repo_root:
         meta["git_repo"] = repo_root
         try:
             meta["git_relpath"] = str(resolved.relative_to(Path(repo_root).resolve()))
         except ValueError:
             pass
-        commit = _git_probe(resolved.parent, ["rev-parse", "HEAD"])
+        commit = git_output(resolved.parent, ["rev-parse", "HEAD"])
         if commit:
             meta["git_commit"] = commit
-        branch = _git_probe(resolved.parent, ["rev-parse", "--abbrev-ref", "HEAD"])
+        branch = git_output(resolved.parent, ["rev-parse", "--abbrev-ref", "HEAD"])
         if branch:
             meta["git_branch"] = branch
-        remote = _git_probe(resolved.parent, ["remote", "get-url", "origin"])
+        remote = git_output(resolved.parent, ["remote", "get-url", "origin"])
         if remote:
             meta["git_remote"] = remote
-        dirty = _git_probe(resolved.parent, ["status", "--porcelain"])
+        dirty = git_output(resolved.parent, ["status", "--porcelain"])
         if dirty is not None:
             meta["git_dirty"] = bool(dirty)
     return meta
@@ -160,7 +141,6 @@ class Store:
         self.root = Path(root).expanduser().resolve() if root is not None else default_store_root()
         self.runs_dir = self.root / "runs"
         self.sources_dir = self.root / "sources"
-        self.index_path = self.root / "index.jsonl"
 
     def ensure_dirs(self) -> None:
         self.runs_dir.mkdir(parents=True, exist_ok=True)
@@ -198,21 +178,6 @@ class Store:
         path = run_dir / "manifest.json"
         stamped = stamp_schema(manifest, version=MANIFEST_SCHEMA_VERSION)
         atomic_write_json(path, stamped)
-
-        # Append compact summary line to index.jsonl for fast inspection.
-        index_entry = {
-            "schema_version": stamped["schema_version"],
-            "id": stamped["id"],
-            "name": stamped["name"],
-            "kind": stamped.get("kind"),
-            "hashes": stamped.get("hashes", {}),
-            "parent": stamped.get("parent"),
-            "inputs": stamped.get("input_refs", {}),
-            "run_dir": str(run_dir.resolve()),
-            "created_at": stamped.get("created_at"),
-        }
-        with self.index_path.open("a") as fh:
-            fh.write(json.dumps(index_entry, sort_keys=True) + "\n")
         return path
 
     def find_manifest(self, prefix: str) -> dict[str, Any]:
@@ -655,7 +620,7 @@ class Run:
                 "artifacts": resolved_artifacts,
                 "run_dir": str(run_dir),
                 "launch_script": str(launch_path),
-                "created_at": existing_created_at or _now_iso(),
+                "created_at": existing_created_at or now_iso(),
                 "jobs": existing_jobs,
             }
         )
@@ -751,7 +716,7 @@ class Run:
                 {
                     "slurm_id": result["job_id"],
                     "status": "SUBMITTED",
-                    "submitted_at": _now_iso(),
+                    "submitted_at": now_iso(),
                 }
             )
             manifest["jobs"] = jobs
@@ -842,7 +807,7 @@ def rerun_run(
                 "slurm_id": result["job_id"],
                 "status": "SUBMITTED",
                 "replayed": True,
-                "submitted_at": _now_iso(),
+                "submitted_at": now_iso(),
             }
         )
         updated["jobs"] = jobs

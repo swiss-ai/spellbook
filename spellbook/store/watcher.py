@@ -14,7 +14,6 @@ import importlib.util
 import inspect
 import json
 import os
-import re
 import shlex
 import subprocess
 import sys
@@ -31,31 +30,13 @@ from spellbook.schema import (
     WATCHER_SCHEMA_VERSION,
     atomic_write_json,
     migrate_watcher_state,
+    now_iso,
     stamp_schema,
 )
-from spellbook.store.manifest import Run, Store, _now_iso, _slugify
+from spellbook.store.cache import detect_checkpoint_step
+from spellbook.store.manifest import Run, Store, _slugify
 
-_STEP_DIR_RE = re.compile(r"^(?:iter|step)_0*(\d+)$")
-
-
-def detect_latest_step(checkpoint_dir: Path) -> int | None:
-    """Return the latest completed checkpoint step in ``checkpoint_dir``, or ``None``."""
-    marker = checkpoint_dir / "latest_checkpointed_iteration.txt"
-    if marker.is_file():
-        text = marker.read_text().strip()
-        if text.isdigit():
-            return int(text)
-
-    if not checkpoint_dir.is_dir():
-        return None
-    steps: list[int] = []
-    for entry in checkpoint_dir.iterdir():
-        if not entry.is_dir():
-            continue
-        match = _STEP_DIR_RE.match(entry.name)
-        if match:
-            steps.append(int(match.group(1)))
-    return max(steps) if steps else None
+detect_latest_step = detect_checkpoint_step
 
 
 def resolve_watch_target(store: Store, target: str) -> tuple[str | None, Path]:
@@ -382,7 +363,7 @@ def render_watcher_script(
             "singleton": singleton,
             "stop_on_done": stop_on_done,
             "script_path": str(script_path),
-            "updated_at": _now_iso(),
+            "updated_at": now_iso(),
         },
         version=WATCHER_SCHEMA_VERSION,
     )
@@ -456,7 +437,7 @@ def watch_start(
     meta = migrate_watcher_state(json.loads(state_path.read_text()))
     meta["slurm_id"] = job_id
     meta["status"] = "RUNNING"
-    meta["updated_at"] = _now_iso()
+    meta["updated_at"] = now_iso()
     atomic_write_json(state_path, stamp_schema(meta, version=WATCHER_SCHEMA_VERSION))
     return {
         "dry_run": False,
@@ -490,7 +471,7 @@ def watch_stop(
     if state_path.is_file():
         meta = migrate_watcher_state(json.loads(state_path.read_text()))
         meta["status"] = "STOPPED"
-        meta["updated_at"] = _now_iso()
+        meta["updated_at"] = now_iso()
         atomic_write_json(state_path, stamp_schema(meta, version=WATCHER_SCHEMA_VERSION))
     return {"dry_run": False, "watcher_id": wid, "stopped": True}
 

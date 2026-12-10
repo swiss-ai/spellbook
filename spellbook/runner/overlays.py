@@ -36,11 +36,8 @@ _GIT_ENV_DEFAULTS = {
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
     with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def _run_git(args: list[str], *, cwd: Path | None = None) -> str:

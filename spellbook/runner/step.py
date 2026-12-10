@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from spellbook.runner.shims import RankShim, shim_from_dict
+from spellbook.schema import dc_from_dict, dc_to_dict
 
 
 @dataclasses.dataclass(frozen=True)
@@ -24,12 +25,7 @@ class HttpReady:
     interval: float = 2.0
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "kind": "http",
-            "url": self.url,
-            "timeout": self.timeout,
-            "interval": self.interval,
-        }
+        return dc_to_dict(self, kind="http")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -42,13 +38,7 @@ class TcpReady:
     interval: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "kind": "tcp",
-            "port": self.port,
-            "host": self.host,
-            "timeout": self.timeout,
-            "interval": self.interval,
-        }
+        return dc_to_dict(self, kind="tcp")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -60,41 +50,26 @@ class FileReady:
     interval: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "kind": "file",
-            "path": self.path,
-            "timeout": self.timeout,
-            "interval": self.interval,
-        }
+        return dc_to_dict(self, kind="file")
 
 
 ReadyCheck = HttpReady | TcpReady | FileReady
+
+_READY_TYPES: dict[str, type[HttpReady | TcpReady | FileReady]] = {
+    "http": HttpReady,
+    "tcp": TcpReady,
+    "file": FileReady,
+}
 
 
 def ready_from_dict(data: dict[str, Any] | None) -> ReadyCheck | None:
     if data is None:
         return None
     kind = data["kind"]
-    if kind == "http":
-        return HttpReady(
-            url=data["url"],
-            timeout=float(data.get("timeout", 300.0)),
-            interval=float(data.get("interval", 2.0)),
-        )
-    if kind == "tcp":
-        return TcpReady(
-            port=int(data["port"]),
-            host=data.get("host"),
-            timeout=float(data.get("timeout", 300.0)),
-            interval=float(data.get("interval", 1.0)),
-        )
-    if kind == "file":
-        return FileReady(
-            path=data["path"],
-            timeout=float(data.get("timeout", 300.0)),
-            interval=float(data.get("interval", 1.0)),
-        )
-    raise ValueError(f"Unknown ready check kind: {kind!r}")
+    cls = _READY_TYPES.get(kind)
+    if cls is None:
+        raise ValueError(f"Unknown ready check kind: {kind!r}")
+    return dc_from_dict(cls, data)
 
 
 def encode_symbol(obj: Any) -> str:
@@ -256,48 +231,13 @@ class Step:
         raise AssertionError("Unreachable step payload state")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "command": list(self.command) if self.command is not None else None,
-            "bash": self.bash,
-            "python": self.python,
-            "script": str(self.script) if self.script is not None else None,
-            "fn": encode_symbol(self.fn) if self.fn is not None else None,
-            "host": self.host,
-            "nodes": list(self.nodes) if isinstance(self.nodes, list) else self.nodes,
-            "gpus_per_node": self.gpus_per_node,
-            "ranks_per_node": self.ranks_per_node,
-            "cpus_per_task": self.cpus_per_task,
-            "share_node": self.share_node,
-            "srun_args": list(self.srun_args),
-            "env": dict(self.env),
-            "rank_shim": self.rank_shim.to_dict() if self.rank_shim is not None else None,
-            "wait_for": list(self.wait_for),
-            "ready": self.ready.to_dict() if self.ready is not None else None,
-            "critical": self.critical,
-            "cwd": self.cwd,
-        }
+        return dc_to_dict(self, fn=encode_symbol(self.fn) if self.fn is not None else None)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Step:
-        return cls(
-            name=data["name"],
-            command=data.get("command"),
-            bash=data.get("bash"),
-            python=data.get("python"),
-            script=data.get("script"),
-            fn=data.get("fn"),
-            host=bool(data.get("host", False)),
-            nodes=data.get("nodes"),
-            gpus_per_node=data.get("gpus_per_node"),
-            ranks_per_node=data.get("ranks_per_node"),
-            cpus_per_task=data.get("cpus_per_task"),
-            share_node=bool(data.get("share_node", False)),
-            srun_args=list(data.get("srun_args", [])),
-            env=dict(data.get("env", {})),
+        return dc_from_dict(
+            cls,
+            data,
             rank_shim=shim_from_dict(data.get("rank_shim")),
-            wait_for=list(data.get("wait_for", [])),
             ready=ready_from_dict(data.get("ready")),
-            critical=bool(data.get("critical", True)),
-            cwd=data.get("cwd"),
         )

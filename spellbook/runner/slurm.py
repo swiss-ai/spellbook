@@ -26,6 +26,8 @@ from spellbook.runner.step import Step
 from spellbook.schema import (
     JOB_SCHEMA_VERSION,
     atomic_write_json,
+    dc_from_dict,
+    dc_to_dict,
     migrate_job,
     stamp_schema,
 )
@@ -189,56 +191,11 @@ class Resources:
         return None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "account": self.account,
-            "partition": self.partition,
-            "nodes": self.nodes,
-            "gpus_per_node": self.gpus_per_node,
-            "ranks_per_node": self.ranks_per_node,
-            "cpus_per_task": self.cpus_per_task,
-            "time": self.time,
-            "exclusive": self.exclusive,
-            "mpi": self.mpi,
-            "network": self.network,
-            "qos": self.qos,
-            "reservation": self.reservation,
-            "exclude": self.exclude,
-            "env": str(self.env) if self.env is not None else None,
-            "extra_mounts": list(self.extra_mounts),
-            "jit_cache": self.jit_cache,
-            "env_allowlist": list(self.env_allowlist) if self.env_allowlist is not None else None,
-            "pass_env": list(self.pass_env),
-            "inherit_env": self.inherit_env,
-            "sbatch_args": list(self.sbatch_args),
-            "srun_args": list(self.srun_args),
-        }
+        return dc_to_dict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Resources:
-        raw_allowlist = data.get("env_allowlist")
-        return cls(
-            account=data.get("account"),
-            partition=data.get("partition"),
-            nodes=int(data.get("nodes", 1)),
-            gpus_per_node=int(data.get("gpus_per_node", 4)),
-            ranks_per_node=data.get("ranks_per_node"),
-            cpus_per_task=data.get("cpus_per_task"),
-            time=data.get("time", "01:00:00"),
-            exclusive=bool(data.get("exclusive", True)),
-            mpi=data.get("mpi", "pmix"),
-            network=data.get("network", "disable_rdzv_get"),
-            qos=data.get("qos"),
-            reservation=data.get("reservation"),
-            exclude=data.get("exclude"),
-            env=data.get("env"),
-            extra_mounts=list(data.get("extra_mounts", [])),
-            jit_cache=data.get("jit_cache", "ritom"),
-            env_allowlist=list(raw_allowlist) if raw_allowlist is not None else None,
-            pass_env=list(data.get("pass_env", [])),
-            inherit_env=bool(data.get("inherit_env", False)),
-            sbatch_args=list(data.get("sbatch_args", [])),
-            srun_args=list(data.get("srun_args", [])),
-        )
+        return dc_from_dict(cls, data, env=data.get("env"))
 
 
 def build_srun_command(
@@ -586,29 +543,22 @@ class Job:
         }
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "steps": [s.to_dict() for s in self.steps],
-            "resources": self.resources.to_dict(),
-            "env": dict(self.env),
-            "hooks": [h.to_dict() for h in self.hooks],
-            "inputs": dict(self.inputs),
-            "run_dir": str(self.run_dir) if self.run_dir is not None else None,
-            "master_port": self.master_port,
-        }
+        return dc_to_dict(
+            self,
+            steps=[s.to_dict() for s in self.steps],
+            hooks=[h.to_dict() for h in self.hooks],
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Job:
         migrated = migrate_job(data)
-        return cls(
-            name=migrated["name"],
+        return dc_from_dict(
+            cls,
+            migrated,
             steps=[Step.from_dict(s) for s in migrated["steps"]],
             resources=Resources.from_dict(migrated.get("resources", {})),
-            env=dict(migrated.get("env", {})),
             hooks=[Hook.from_dict(h) for h in migrated.get("hooks", [])],
-            inputs=dict(migrated.get("inputs", {})),
             run_dir=Path(migrated["run_dir"]) if migrated.get("run_dir") else None,
-            master_port=int(migrated.get("master_port", 29500)),
         )
 
 

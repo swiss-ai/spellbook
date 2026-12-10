@@ -213,7 +213,7 @@ def test_skip_if_completed_and_cli_store_commands(
     assert len(submitted) == 2
     base_id, var_id = submitted[0]["id"], submitted[1]["id"]
 
-    # Mark base as COMPLETED and verify --skip-done skips it.
+    # Mark base as COMPLETED and verify default hash caching skips it (unless --force).
     base_manifest_path = Path(submitted[0]["run_dir"]) / "manifest.json"
     m = json.loads(base_manifest_path.read_text())
     m["status"] = "COMPLETED"
@@ -227,7 +227,6 @@ def test_skip_if_completed_and_cli_store_commands(
             "base",
             "--store",
             str(store_root),
-            "--skip-done",
             "--dry-run",
             "--json",
         ]
@@ -235,6 +234,7 @@ def test_skip_if_completed_and_cli_store_commands(
     assert rc_skip == 0
     skipped = json.loads(capsys.readouterr().out)
     assert skipped[0]["skipped"] is True
+    assert skipped[0]["cached"] is True
 
     # sb ls / show / diff / tree
     assert cli_main(["ls", "--store", str(store_root), "--json"]) == 0

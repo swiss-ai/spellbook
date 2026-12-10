@@ -11,6 +11,8 @@ import dataclasses
 from pathlib import Path
 from typing import Any
 
+from spellbook.schema import dc_from_dict, dc_to_dict
+
 
 @dataclasses.dataclass(frozen=True)
 class NsysProfile:
@@ -37,39 +39,11 @@ class NsysProfile:
             object.__setattr__(self, "raw_args", tuple(str(a) for a in self.raw_args))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "output_dir": self.output_dir,
-            "ranks": list(self.ranks) if self.ranks is not None else None,
-            "trace": self.trace,
-            "capture_range": self.capture_range,
-            "capture_range_end": self.capture_range_end,
-            "cuda_graph_trace": self.cuda_graph_trace,
-            "pytorch": self.pytorch,
-            "python_sampling": self.python_sampling,
-            "nic_metrics": self.nic_metrics,
-            "tmpdir": self.tmpdir,
-            "extra_args": list(self.extra_args),
-            "raw_args": list(self.raw_args) if self.raw_args is not None else None,
-        }
+        return dc_to_dict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> NsysProfile | None:
-        if data is None:
-            return None
-        return cls(
-            output_dir=data.get("output_dir"),
-            ranks=data.get("ranks"),
-            trace=str(data.get("trace", "cuda,nvtx,osrt")),
-            capture_range=data.get("capture_range", "cudaProfilerApi"),
-            capture_range_end=str(data.get("capture_range_end", "stop")),
-            cuda_graph_trace=str(data.get("cuda_graph_trace", "node")),
-            pytorch=str(data.get("pytorch", "autograd-nvtx")),
-            python_sampling=bool(data.get("python_sampling", False)),
-            nic_metrics=bool(data.get("nic_metrics", False)),
-            tmpdir=data.get("tmpdir"),
-            extra_args=list(data.get("extra_args", [])),
-            raw_args=data.get("raw_args"),
-        )
+        return None if data is None else dc_from_dict(cls, data)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,21 +59,11 @@ class Debugpy:
             object.__setattr__(self, "ranks", tuple(int(r) for r in self.ranks))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "port": self.port,
-            "ranks": list(self.ranks) if self.ranks is not None else None,
-            "wait_for_client": self.wait_for_client,
-        }
+        return dc_to_dict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> Debugpy | None:
-        if data is None:
-            return None
-        return cls(
-            port=int(data.get("port", 5678)),
-            ranks=data.get("ranks"),
-            wait_for_client=bool(data.get("wait_for_client", True)),
-        )
+        return None if data is None else dc_from_dict(cls, data)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -114,15 +78,7 @@ class TorchDistShim:
     debugpy: Debugpy | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "kind": "torch_dist",
-            "numa_bind": self.numa_bind,
-            "numa_membind": self.numa_membind,
-            "tmp_cache": self.tmp_cache,
-            "master_port": self.master_port,
-            "nsys": self.nsys.to_dict() if self.nsys is not None else None,
-            "debugpy": self.debugpy.to_dict() if self.debugpy is not None else None,
-        }
+        return dc_to_dict(self, kind="torch_dist")
 
     def render(self) -> str:
         nsys_cfg = self.nsys.to_dict() if self.nsys is not None else None
@@ -265,18 +221,7 @@ class RayShim:
     ready_timeout: int = 900
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "kind": "ray",
-            "port": self.port,
-            "gpus_per_node": self.gpus_per_node,
-            "numa_membind": self.numa_membind,
-            "gpu_affinity_map": self.gpu_affinity_map,
-            "tmp_cache": self.tmp_cache,
-            "strip_mpi_slurm_env": self.strip_mpi_slurm_env,
-            "min_worker_port": self.min_worker_port,
-            "max_worker_port": self.max_worker_port,
-            "ready_timeout": self.ready_timeout,
-        }
+        return dc_to_dict(self, kind="ray")
 
     def render(self) -> str:
         return f'''#!/usr/bin/env python3
@@ -513,24 +458,12 @@ def shim_from_dict(data: dict[str, Any] | None) -> RankShim | None:
         return None
     kind = data["kind"]
     if kind == "torch_dist":
-        return TorchDistShim(
-            numa_bind=bool(data.get("numa_bind", False)),
-            numa_membind=data.get("numa_membind"),
-            tmp_cache=bool(data.get("tmp_cache", False)),
-            master_port=int(data.get("master_port", 29500)),
+        return dc_from_dict(
+            TorchDistShim,
+            data,
             nsys=NsysProfile.from_dict(data.get("nsys")),
             debugpy=Debugpy.from_dict(data.get("debugpy")),
         )
     if kind == "ray":
-        return RayShim(
-            port=int(data.get("port", 6379)),
-            gpus_per_node=int(data.get("gpus_per_node", 4)),
-            numa_membind=data.get("numa_membind", "0-3"),
-            gpu_affinity_map=bool(data.get("gpu_affinity_map", True)),
-            tmp_cache=bool(data.get("tmp_cache", True)),
-            strip_mpi_slurm_env=bool(data.get("strip_mpi_slurm_env", True)),
-            min_worker_port=data.get("min_worker_port", 2000),
-            max_worker_port=data.get("max_worker_port", 2999),
-            ready_timeout=int(data.get("ready_timeout", 900)),
-        )
+        return dc_from_dict(RayShim, data)
     raise ValueError(f"Unknown rank shim kind: {kind!r}")

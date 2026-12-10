@@ -17,7 +17,6 @@ Strictness = Literal["semantic", "exec", "full"]
 # Env vars that reflect runtime/cache/logging plumbing rather than numerical execution.
 _NON_EXEC_ENV_PREFIXES = (
     "WANDB_",
-    "SLACK_",
     "HF_TOKEN",
     "XDG_CACHE_",
     "PIP_CACHE_",
@@ -59,11 +58,8 @@ def sha256_text(text: str) -> str:
 
 
 def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
     with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 @dataclasses.dataclass(frozen=True)

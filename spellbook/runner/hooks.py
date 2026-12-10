@@ -8,7 +8,6 @@ and are dynamically imported by ``sb _batch`` without touching Spellbook core.
 from __future__ import annotations
 
 import dataclasses
-import datetime
 import json
 import signal
 import subprocess
@@ -17,7 +16,12 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from spellbook.runner.step import encode_symbol, load_symbol
-from spellbook.schema import LEGACY_HOOK_SYMBOLS, MANIFEST_SCHEMA_VERSION, atomic_write_json
+from spellbook.schema import (
+    LEGACY_HOOK_SYMBOLS,
+    MANIFEST_SCHEMA_VERSION,
+    atomic_write_json,
+    now_iso,
+)
 
 
 class Hook:
@@ -76,10 +80,6 @@ class Hook:
         return hook_cls(**params)
 
 
-def _now_iso() -> str:
-    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-
-
 @dataclasses.dataclass
 class ManifestTracker(Hook):
     """Update ``manifest.json`` status and job timing on the batch host node."""
@@ -111,7 +111,7 @@ class ManifestTracker(Hook):
             entry = {"slurm_id": slurm_id}
             jobs.append(entry)
         entry["status"] = status
-        entry["updated_at"] = _now_iso()
+        entry["updated_at"] = now_iso()
         entry.update(extra)
         data["status"] = status
         data["jobs"] = jobs
@@ -123,7 +123,7 @@ class ManifestTracker(Hook):
 
     def pre_step(self, ctx: Any) -> None:
         self._started_monotonic = time.monotonic()
-        self._update(ctx, "RUNNING", started_at=_now_iso())
+        self._update(ctx, "RUNNING", started_at=now_iso())
 
     def on_signal(self, signum: int, ctx: Any) -> None:
         self._update(ctx, "SIGNALED", signal=signum)
@@ -138,7 +138,7 @@ class ManifestTracker(Hook):
             status,
             exit_code=exit_code,
             duration_s=duration,
-            finished_at=_now_iso(),
+            finished_at=now_iso(),
         )
 
 

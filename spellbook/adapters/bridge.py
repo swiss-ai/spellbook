@@ -103,28 +103,166 @@ def _resolve_source(
     raise ValueError(f"Missing source for {overlay_name!r}.")
 
 
-def _resolve_script_path(hfconverter_root: str, converter_script: str) -> str:
-    script = Path(converter_script)
-    if script.is_absolute():
-        return str(script)
-    return str(Path(hfconverter_root) / converter_script)
-
-
-def _build_runtime_prelude(
+def _build_conversion_run(
     *,
-    megatron_root: str,
-    bridge_root: str,
+    direction: Literal["export", "import"],
+    name: str,
+    kind: str,
+    positionals_shell: str,
+    extra_flags: list[str],
+    extra_spec: dict[str, Any],
+    inputs: dict[str, str | Run],
+    artifacts: dict[str, str],
+    cache_paths: list[str],
     offline: bool,
-) -> str:
-    py_prefix = f"{megatron_root}:{bridge_root}/src:{bridge_root}/scripts/conversion"
+    mount_inputs_ro: bool,
+    tp: int,
+    pp: int,
+    ep: int,
+    etp: int,
+    vpp: int | None,
+    dtype: str,
+    torch_dtype: str | None,
+    pipeline_layout: str | None,
+    model_overrides: dict[str, Any] | list[str] | None,
+    trust_remote_code: bool,
+    hfconverter: SourceOverlay | str | Path | None,
+    converter_script: str,
+    megatron_root: SourceOverlay | str | Path,
+    bridge_root: SourceOverlay | str | Path,
+    cpu_memory_nodes: str | None,
+    extra_args: list[str] | None,
+    resources: Resources | None,
+    env: dict[str, str] | None,
+    hooks: list[Hook] | None,
+    overlays: list[SourceOverlay] | None,
+    strictness: Strictness,
+) -> Run:
+    resolved_dtype = _normalize_dtype(torch_dtype if torch_dtype is not None else dtype)
+    res = (
+        dataclasses.replace(resources)
+        if resources is not None
+        else Resources(nodes=1, gpus_per_node=4, env="nemo-rl")
+    )
+    _validate_topology(res=res, tp=tp, pp=pp, ep=ep, etp=etp, vpp=vpp)
+
+    all_overlays = list(overlays or [])
+    hfconv_root, all_overlays = _resolve_source(
+        hfconverter,
+        default_overlay=SourceOverlay(
+            name="hfconverter",
+            repo=SWISSAI_HFCONVERTER_REPO,
+            ref="main",
+            mount=DEFAULT_HFCONVERTER_MOUNT,
+        ),
+        overlay_name="hfconverter",
+        existing_overlays=all_overlays,
+    )
+    meg_root, all_overlays = _resolve_source(
+        megatron_root,
+        default_overlay=None,
+        overlay_name="megatron",
+        existing_overlays=all_overlays,
+    )
+    br_root, all_overlays = _resolve_source(
+        bridge_root,
+        default_overlay=None,
+        overlay_name="bridge",
+        existing_overlays=all_overlays,
+    )
+
+    script = Path(converter_script)
+    script_path = str(script if script.is_absolute() else (Path(hfconv_root) / converter_script))
+    override_items = _format_model_overrides(model_overrides)
+
+    flags: list[str] = [
+        "--tp",
+        str(tp),
+        "--pp",
+        str(pp),
+        "--ep",
+        str(ep),
+        "--etp",
+        str(etp),
+        "--dtype",
+        resolved_dtype,
+        *extra_flags,
+        "--megatron-root",
+        meg_root,
+        "--bridge-root",
+        br_root,
+    ]
+    if pipeline_layout:
+        flags += ["--pipeline-layout", pipeline_layout]
+    for item in override_items:
+        flags += ["--model-override", item]
+    if trust_remote_code:
+        flags.append("--trust-remote-code")
+    if extra_args:
+        flags.extend(str(a) for a in extra_args)
+
+    py_prefix = f"{meg_root}:{br_root}/src:{br_root}/scripts/conversion"
     offline_val = "1" if offline else "0"
-    return (
+    bash_body = (
         f'export PYTHONPATH={shlex.quote(py_prefix)}"${{PYTHONPATH:+:$PYTHONPATH}}"\n'
         "export PYTHONNOUSERSITE=1\n"
         "export PYTHONDONTWRITEBYTECODE=1\n"
         "export CUDA_DEVICE_MAX_CONNECTIONS=1\n"
         f"export HF_HUB_OFFLINE={offline_val}\n"
         f"export TRANSFORMERS_OFFLINE={offline_val}\n"
+        'mkdir -p "$SB_RUN_DIR/outputs"\n'
+        f"exec python3 {shlex.quote(script_path)} {direction} "
+        f"{positionals_shell} {shlex.join(flags)}\n"
+    )
+
+    step = Step(
+        name=direction,
+        bash=bash_body,
+        rank_shim=TorchDistShim(
+            numa_bind=cpu_memory_nodes is not None,
+            numa_membind=cpu_memory_nodes,
+            tmp_cache=True,
+        ),
+    )
+
+    exec_spec: dict[str, Any] = {
+        "tp": tp,
+        "pp": pp,
+        "ep": ep,
+        "etp": etp,
+        "nodes": res.nodes,
+        "gpus_per_node": res.gpus_per_node,
+        "cpu_memory_nodes": cpu_memory_nodes,
+        "megatron_root": meg_root,
+        "bridge_root": br_root,
+    }
+    if vpp is not None:
+        exec_spec["vpp"] = vpp
+
+    return Run(
+        name=name,
+        kind=kind,
+        spec={
+            "converter": "swiss-ai/hfconverter",
+            "converter_script": converter_script,
+            "dtype": resolved_dtype,
+            "pipeline_layout": pipeline_layout,
+            "model_overrides": override_items,
+            "trust_remote_code": trust_remote_code,
+            "extra_args": list(extra_args or []),
+            **extra_spec,
+        },
+        exec_spec=exec_spec,
+        steps=[step],
+        resources=res,
+        env=dict(env or {}),
+        hooks=list(hooks or []),
+        overlays=all_overlays,
+        inputs=inputs,
+        strictness=strictness,
+        mount_inputs_ro=mount_inputs_ro,
+        artifacts=artifacts,
+        cache_paths=cache_paths,
     )
 
 
@@ -160,14 +298,7 @@ def export_hf(
     overlays: list[SourceOverlay] | None = None,
     strictness: Strictness = "exec",
 ) -> Run:
-    """Build a tracked Megatron → HF export ``Run`` via ``swiss-ai/hfconverter``.
-
-    By default, mounts ``swiss-ai/hfconverter@main`` via :class:`SourceOverlay`
-    and uses the Alps7 ``nemo-rl`` container's ``/opt/megatron-lm`` and
-    ``/opt/megatron-bridge`` checkouts. Pass ``hfconverter``, ``megatron_root``,
-    or ``bridge_root`` as either a local path or a pinned :class:`SourceOverlay`
-    (with optional ``patches``) to override any of the three repositories.
-    """
+    """Build a tracked Megatron → HF export ``Run`` via ``swiss-ai/hfconverter``."""
     ref = hf_reference if hf_reference is not None else hf_model
     if ref is None:
         raise ValueError("bridge.export_hf requires hf_reference=... (local HF reference dir).")
@@ -180,139 +311,58 @@ def export_hf(
     if expected_hf_index and expected_hf_keys:
         raise ValueError("Specify at most one of expected_hf_index or expected_hf_keys.")
 
-    resolved_dtype = _normalize_dtype(torch_dtype if torch_dtype is not None else dtype)
-    res = (
-        dataclasses.replace(resources)
-        if resources is not None
-        else Resources(nodes=1, gpus_per_node=4, env="nemo-rl")
-    )
-    _validate_topology(res=res, tp=tp, pp=pp, ep=ep, etp=etp, vpp=vpp)
-
-    all_overlays = list(overlays or [])
-    hfconv_root, all_overlays = _resolve_source(
-        hfconverter,
-        default_overlay=SourceOverlay(
-            name="hfconverter",
-            repo=SWISSAI_HFCONVERTER_REPO,
-            ref="main",
-            mount=DEFAULT_HFCONVERTER_MOUNT,
-        ),
-        overlay_name="hfconverter",
-        existing_overlays=all_overlays,
-    )
-    meg_root, all_overlays = _resolve_source(
-        megatron_root,
-        default_overlay=None,
-        overlay_name="megatron",
-        existing_overlays=all_overlays,
-    )
-    br_root, all_overlays = _resolve_source(
-        bridge_root,
-        default_overlay=None,
-        overlay_name="bridge",
-        existing_overlays=all_overlays,
-    )
-
-    script_path = _resolve_script_path(hfconv_root, converter_script)
-    override_items = _format_model_overrides(model_overrides)
-
-    flags: list[str] = [
-        "--tp",
-        str(tp),
-        "--pp",
-        str(pp),
-        "--ep",
-        str(ep),
-        "--etp",
-        str(etp),
-        "--dtype",
-        resolved_dtype,
+    extra_flags: list[str] = [
         "--reference-mode",
         reference_mode,
         "--max-shard-size-gib",
         str(max_shard_size_gib),
-        "--megatron-root",
-        meg_root,
-        "--bridge-root",
-        br_root,
     ]
     if vpp is not None:
-        flags += ["--vpp", str(vpp)]
-    if pipeline_layout:
-        flags += ["--pipeline-layout", pipeline_layout]
+        extra_flags += ["--vpp", str(vpp)]
     if expected_hf_index:
-        flags += ["--expected-hf-index", str(expected_hf_index)]
+        extra_flags += ["--expected-hf-index", str(expected_hf_index)]
     if expected_hf_keys:
-        flags += ["--expected-hf-keys", str(expected_hf_keys)]
-    for item in override_items:
-        flags += ["--model-override", item]
-    if trust_remote_code:
-        flags.append("--trust-remote-code")
-    if extra_args:
-        flags.extend(str(a) for a in extra_args)
-
-    prelude = _build_runtime_prelude(
-        megatron_root=meg_root,
-        bridge_root=br_root,
-        offline=True,
-    )
-    bash_body = (
-        f"{prelude}"
-        'mkdir -p "$SB_RUN_DIR/outputs"\n'
-        f"exec python3 {shlex.quote(script_path)} export "
-        '"$SB_INPUT_CHECKPOINT" "$SB_INPUT_REFERENCE" "$SB_RUN_DIR/outputs/hf" '
-        f"{shlex.join(flags)}\n"
-    )
-
-    step = Step(
-        name="export",
-        bash=bash_body,
-        rank_shim=TorchDistShim(
-            numa_bind=cpu_memory_nodes is not None,
-            numa_membind=cpu_memory_nodes,
-            tmp_cache=True,
-        ),
-    )
+        extra_flags += ["--expected-hf-keys", str(expected_hf_keys)]
 
     ref_input: str | Run = ref if isinstance(ref, Run) else str(ref)
-    return Run(
+    return _build_conversion_run(
+        direction="export",
         name=name,
         kind="bridge.export_hf",
-        spec={
-            "converter": "swiss-ai/hfconverter",
-            "converter_script": converter_script,
+        positionals_shell='"$SB_INPUT_CHECKPOINT" "$SB_INPUT_REFERENCE" "$SB_RUN_DIR/outputs/hf"',
+        extra_flags=extra_flags,
+        extra_spec={
             "reference_mode": reference_mode,
-            "dtype": resolved_dtype,
             "max_shard_size_gib": max_shard_size_gib,
-            "pipeline_layout": pipeline_layout,
             "expected_hf_index": str(expected_hf_index) if expected_hf_index else None,
             "expected_hf_keys": str(expected_hf_keys) if expected_hf_keys else None,
-            "model_overrides": override_items,
-            "trust_remote_code": trust_remote_code,
-            "extra_args": list(extra_args or []),
         },
-        exec_spec={
-            "tp": tp,
-            "pp": pp,
-            "ep": ep,
-            "etp": etp,
-            "vpp": vpp,
-            "nodes": res.nodes,
-            "gpus_per_node": res.gpus_per_node,
-            "cpu_memory_nodes": cpu_memory_nodes,
-            "megatron_root": meg_root,
-            "bridge_root": br_root,
-        },
-        steps=[step],
-        resources=res,
-        env=dict(env or {}),
-        hooks=list(hooks or []),
-        overlays=all_overlays,
         inputs={"checkpoint": source, "reference": ref_input},
-        strictness=strictness,
-        mount_inputs_ro=True,
         artifacts={"hf": "hf"},
         cache_paths=["outputs/hf/config.json"],
+        offline=True,
+        mount_inputs_ro=True,
+        tp=tp,
+        pp=pp,
+        ep=ep,
+        etp=etp,
+        vpp=vpp,
+        dtype=dtype,
+        torch_dtype=torch_dtype,
+        pipeline_layout=pipeline_layout,
+        model_overrides=model_overrides,
+        trust_remote_code=trust_remote_code,
+        hfconverter=hfconverter,
+        converter_script=converter_script,
+        megatron_root=megatron_root,
+        bridge_root=bridge_root,
+        cpu_memory_nodes=cpu_memory_nodes,
+        extra_args=extra_args,
+        resources=resources,
+        env=env,
+        hooks=hooks,
+        overlays=overlays,
+        strictness=strictness,
     )
 
 
@@ -343,126 +393,39 @@ def import_hf(
     strictness: Strictness = "exec",
 ) -> Run:
     """Build a tracked HF → Megatron import ``Run`` via ``swiss-ai/hfconverter``."""
-    resolved_dtype = _normalize_dtype(torch_dtype if torch_dtype is not None else dtype)
-    res = (
-        dataclasses.replace(resources)
-        if resources is not None
-        else Resources(nodes=1, gpus_per_node=4, env="nemo-rl")
-    )
-    _validate_topology(res=res, tp=tp, pp=pp, ep=ep, etp=etp)
-
-    all_overlays = list(overlays or [])
-    hfconv_root, all_overlays = _resolve_source(
-        hfconverter,
-        default_overlay=SourceOverlay(
-            name="hfconverter",
-            repo=SWISSAI_HFCONVERTER_REPO,
-            ref="main",
-            mount=DEFAULT_HFCONVERTER_MOUNT,
-        ),
-        overlay_name="hfconverter",
-        existing_overlays=all_overlays,
-    )
-    meg_root, all_overlays = _resolve_source(
-        megatron_root,
-        default_overlay=None,
-        overlay_name="megatron",
-        existing_overlays=all_overlays,
-    )
-    br_root, all_overlays = _resolve_source(
-        bridge_root,
-        default_overlay=None,
-        overlay_name="bridge",
-        existing_overlays=all_overlays,
-    )
-
-    script_path = _resolve_script_path(hfconv_root, converter_script)
-    override_items = _format_model_overrides(model_overrides)
-
-    flags: list[str] = [
-        "--tp",
-        str(tp),
-        "--pp",
-        str(pp),
-        "--ep",
-        str(ep),
-        "--etp",
-        str(etp),
-        "--dtype",
-        resolved_dtype,
-        "--megatron-root",
-        meg_root,
-        "--bridge-root",
-        br_root,
-    ]
-    if hf_revision:
-        flags += ["--hf-revision", hf_revision]
-    if pipeline_layout:
-        flags += ["--pipeline-layout", pipeline_layout]
-    for item in override_items:
-        flags += ["--model-override", item]
-    if trust_remote_code:
-        flags.append("--trust-remote-code")
-    if extra_args:
-        flags.extend(str(a) for a in extra_args)
-
     is_local_ref = isinstance(hf_model, (Path, Run)) or str(hf_model).startswith(("/", "."))
-    prelude = _build_runtime_prelude(
-        megatron_root=meg_root,
-        bridge_root=br_root,
-        offline=is_local_ref,
-    )
-    bash_body = (
-        f"{prelude}"
-        'mkdir -p "$SB_RUN_DIR/outputs"\n'
-        f"exec python3 {shlex.quote(script_path)} import "
-        '"$SB_INPUT_MODEL" "$SB_RUN_DIR/outputs/megatron" '
-        f"{shlex.join(flags)}\n"
-    )
-
-    step = Step(
-        name="import",
-        bash=bash_body,
-        rank_shim=TorchDistShim(
-            numa_bind=cpu_memory_nodes is not None,
-            numa_membind=cpu_memory_nodes,
-            tmp_cache=True,
-        ),
-    )
-
     model_input: str | Run = hf_model if isinstance(hf_model, Run) else str(hf_model)
-    return Run(
+    return _build_conversion_run(
+        direction="import",
         name=name,
         kind="bridge.import_hf",
-        spec={
-            "converter": "swiss-ai/hfconverter",
-            "converter_script": converter_script,
-            "hf_revision": hf_revision,
-            "dtype": resolved_dtype,
-            "pipeline_layout": pipeline_layout,
-            "model_overrides": override_items,
-            "trust_remote_code": trust_remote_code,
-            "extra_args": list(extra_args or []),
-        },
-        exec_spec={
-            "tp": tp,
-            "pp": pp,
-            "ep": ep,
-            "etp": etp,
-            "nodes": res.nodes,
-            "gpus_per_node": res.gpus_per_node,
-            "cpu_memory_nodes": cpu_memory_nodes,
-            "megatron_root": meg_root,
-            "bridge_root": br_root,
-        },
-        steps=[step],
-        resources=res,
-        env=dict(env or {}),
-        hooks=list(hooks or []),
-        overlays=all_overlays,
+        positionals_shell='"$SB_INPUT_MODEL" "$SB_RUN_DIR/outputs/megatron"',
+        extra_flags=["--hf-revision", hf_revision] if hf_revision else [],
+        extra_spec={"hf_revision": hf_revision},
         inputs={"model": model_input},
-        strictness=strictness,
-        mount_inputs_ro=is_local_ref,
         artifacts={"megatron": "megatron"},
         cache_paths=["outputs/megatron"],
+        offline=is_local_ref,
+        mount_inputs_ro=is_local_ref,
+        tp=tp,
+        pp=pp,
+        ep=ep,
+        etp=etp,
+        vpp=None,
+        dtype=dtype,
+        torch_dtype=torch_dtype,
+        pipeline_layout=pipeline_layout,
+        model_overrides=model_overrides,
+        trust_remote_code=trust_remote_code,
+        hfconverter=hfconverter,
+        converter_script=converter_script,
+        megatron_root=megatron_root,
+        bridge_root=bridge_root,
+        cpu_memory_nodes=cpu_memory_nodes,
+        extra_args=extra_args,
+        resources=resources,
+        env=env,
+        hooks=hooks,
+        overlays=overlays,
+        strictness=strictness,
     )

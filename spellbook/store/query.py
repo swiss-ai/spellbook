@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from spellbook.store.dag import build_dag
 from spellbook.store.manifest import Store
 
 
@@ -118,86 +119,42 @@ def format_diff(diff: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _upstream_ids(manifest: dict[str, Any]) -> list[tuple[str, str]]:
-    """Return list of ``(edge_label, upstream_run_id)`` edges for a manifest."""
-    edges: list[tuple[str, str]] = []
-    parent = manifest.get("parent")
-    if parent:
-        edges.append(("parent", str(parent).split("@", 1)[0]))
-    for input_name, ref in sorted(manifest.get("input_refs", {}).items()):
-        ref_str = str(ref)
-        if "/" in ref_str:
-            continue
-        edges.append((f"in:{input_name}", ref_str.split("@", 1)[0]))
-    return edges
-
-
 def lineage_tree(store: Store, ref: str | None = None) -> dict[str, Any]:
-    """Build the parent/input lineage graph (whole store, or focused around ``ref``)."""
-    manifests = store.iter_manifests()
-    by_id: dict[str, dict[str, Any]] = {str(m["id"]): m for m in manifests}
+    """Build the parent/input lineage tree view from ``build_dag()``."""
+    dag = build_dag(store, ref=ref)
+    by_id = {n["id"]: n for n in dag["nodes"]}
+    children_of: dict[str, list[tuple[str, str]]] = {nid: [] for nid in by_id}
+    has_parent: set[str] = set()
+    for edge in dag["edges"]:
+        label = (
+            "parent"
+            if edge.get("kind") == "parent"
+            else f"in:{edge.get('input_name') or edge['label']}"
+        )
+        children_of[edge["source"]].append((label, edge["target"]))
+        has_parent.add(edge["target"])
 
-    children_of: dict[str, list[tuple[str, str]]] = {rid: [] for rid in by_id}
-    parents_of: dict[str, list[tuple[str, str]]] = {rid: [] for rid in by_id}
-
-    for rid, m in by_id.items():
-        for label, up_id in _upstream_ids(m):
-            if up_id in by_id:
-                children_of[up_id].append((label, rid))
-                parents_of[rid].append((label, up_id))
-
-    if ref is not None:
-        focus = store.find_manifest(ref.split("@", 1)[0])
-        focus_id = str(focus["id"])
-        # Walk up to roots connected to focus, then include descendants from focus.
-        connected: set[str] = {focus_id}
-        stack = [focus_id]
-        while stack:
-            cur = stack.pop()
-            for _, up_id in parents_of.get(cur, []):
-                if up_id not in connected:
-                    connected.add(up_id)
-                    stack.append(up_id)
-        stack = [focus_id]
-        while stack:
-            cur = stack.pop()
-            for _, child_id in children_of.get(cur, []):
-                if child_id not in connected:
-                    connected.add(child_id)
-                    stack.append(child_id)
-    else:
-        focus_id = None
-        connected = set(by_id)
-
-    roots = [
-        rid
-        for rid in by_id
-        if rid in connected and not any(up_id in connected for _, up_id in parents_of.get(rid, []))
-    ]
-    if not roots and focus_id:
-        roots = [focus_id]
+    roots = [nid for nid in by_id if nid not in has_parent]
+    if not roots and dag["focus"]:
+        roots = [dag["focus"]]
 
     def build_node(rid: str, edge: str | None, seen: set[str]) -> dict[str, Any]:
-        m = by_id[rid]
-        node: dict[str, Any] = {
+        node = by_id[rid]
+        return {
             "id": rid,
-            "name": m.get("name", ""),
-            "kind": m.get("kind", ""),
-            "status": m.get("status", ""),
+            "name": node["name"],
+            "kind": node["kind"],
+            "status": node["status"],
             "edge": edge,
-            "focus": rid == focus_id,
-            "children": [],
+            "focus": node["focus"],
+            "children": [
+                build_node(cid, lbl, seen | {rid})
+                for lbl, cid in children_of[rid]
+                if cid not in seen
+            ],
         }
-        next_seen = seen | {rid}
-        for label, child_id in children_of.get(rid, []):
-            if child_id in connected and child_id not in next_seen:
-                node["children"].append(build_node(child_id, label, next_seen))
-        return node
 
-    return {
-        "focus": focus_id,
-        "roots": [build_node(r, None, set()) for r in roots],
-    }
+    return {"focus": dag["focus"], "roots": [build_node(r, None, set()) for r in roots]}
 
 
 def format_tree(tree: dict[str, Any]) -> str:

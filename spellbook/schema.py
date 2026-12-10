@@ -10,13 +10,17 @@ files written by a newer schema version with a clear upgrade error.
 from __future__ import annotations
 
 import copy
+import dataclasses
+import datetime
 import functools
 import importlib.metadata
 import json
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+T = TypeVar("T")
 
 MANIFEST_SCHEMA_VERSION = 1
 JOB_SCHEMA_VERSION = 1
@@ -42,7 +46,48 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
-def _git_output(repo_dir: Path, args: list[str]) -> str | None:
+def now_iso() -> str:
+    """Return the current local timestamp formatted as ISO-8601 seconds."""
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return [_json_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _json_value(v) for k, v in value.items()}
+    return value
+
+
+def dc_to_dict(obj: Any, *, kind: str | None = None, **overrides: Any) -> dict[str, Any]:
+    """Serialize a dataclass into plain JSON-ready dicts, preserving nested ``to_dict()``."""
+    out: dict[str, Any] = {}
+    if kind is not None:
+        out["kind"] = kind
+    for field in dataclasses.fields(obj):
+        if not field.init or field.name in overrides:
+            continue
+        val = getattr(obj, field.name)
+        if dataclasses.is_dataclass(val) and not isinstance(val, type):
+            out[field.name] = val.to_dict() if hasattr(val, "to_dict") else dc_to_dict(val)
+        else:
+            out[field.name] = _json_value(val)
+    out.update(overrides)
+    return out
+
+
+def dc_from_dict(cls: type[T], data: dict[str, Any], **overrides: Any) -> T:
+    """Reconstruct a dataclass from a dict, ignoring unknown keys for forward compatibility."""
+    dc_cls: Any = cls
+    field_names = {f.name for f in dataclasses.fields(dc_cls) if f.init}
+    kwargs = {k: v for k, v in data.items() if k in field_names}
+    kwargs.update(overrides)
+    return dc_cls(**kwargs)
+
+
+def git_output(repo_dir: Path, args: list[str]) -> str | None:
     try:
         res = subprocess.run(
             ["git", "-C", str(repo_dir), *args],
@@ -67,11 +112,11 @@ def spellbook_provenance() -> dict[str, Any]:
         pkg_version = "0.0.0"
 
     repo_root = Path(__file__).resolve().parent.parent
-    git_sha = _git_output(repo_root, ["rev-parse", "HEAD"])
+    git_sha = git_output(repo_root, ["rev-parse", "HEAD"])
     info: dict[str, Any] = {"spellbook_version": pkg_version}
     if git_sha:
         info["spellbook_git_sha"] = git_sha
-        dirty_out = _git_output(repo_root, ["status", "--porcelain"])
+        dirty_out = git_output(repo_root, ["status", "--porcelain"])
         if dirty_out is not None:
             info["spellbook_dirty"] = bool(dirty_out)
     return info
