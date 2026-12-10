@@ -63,11 +63,20 @@ uv run sb run --alloc "$ALLOC" -- python check_nccl.py
 uv run sb alloc stop "$ALLOC"
 ```
 
-In Python, `Job`, `Step`, `Resources`, `Hook` (`ManifestTracker`, `AutoRequeue`, `Vetnode`, `SlackNotify`), and opt-in stdlib rank shims (`TorchDistShim`, `RayShim`) live in `spellbook.runner`:
+In Python, `Job`, `Step`, `Resources`, `Hook` (`ManifestTracker`, `AutoRequeue`, `Vetnode`, `SlackNotify`), `SourceOverlay`, and opt-in stdlib rank shims (`TorchDistShim`, `RayShim`) live in `spellbook.runner`, while tracked hash-connected `Run`s and `Store` live in `spellbook.store` (re-exported from top-level `spellbook`):
 
 - One `Step` covers container `srun` commands, inline `bash`/`python`, external scripts, and `host=True` batch-node bash or Python callables (`fn=my_fn`).
 - Simple single-step jobs with no hooks render a flat `launch.sh` (`exec srun ...` or `exec bash ...`); hooked or multi-step jobs run through `sb _batch` on the compute host node.
 - Base EDF `.toml` files preserve their `[annotations]` verbatim when merging extra mounts or cache settings (`jit_cache="ritom" | "tmp"`).
+- Tracked `Run`s compute all three hashes (`semantic`, `exec`, `full`) with configurable `strictness`, link separate downstream runs via `inputs={"model": "<hash>@5000"}`, and support fail-fast `SourceOverlay` checkouts + `.patch` files:
+
+```bash
+uv run sb submit experiments/my_run.py --dry-run --json
+uv run sb ls
+uv run sb show <hash>
+uv run sb diff <hash_a> <hash_b>
+uv run sb tree [hash]
+```
 
 ### `csv` — export experiments to a CSV file
 

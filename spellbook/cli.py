@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shlex
@@ -13,6 +14,7 @@ from typing import Any
 
 from spellbook.runner.batch import run_batch
 from spellbook.runner.edf import DEFAULT_MEGACHONK_EDF, JitCacheMode
+from spellbook.runner.overlays import parse_overlay_spec
 from spellbook.runner.slurm import (
     Resources,
     alloc_list,
@@ -20,6 +22,15 @@ from spellbook.runner.slurm import (
     alloc_stop,
     build_srun_command,
     run_ephemeral,
+)
+from spellbook.store.manifest import Run, Store
+from spellbook.store.query import (
+    diff_runs,
+    format_diff,
+    format_tree,
+    lineage_tree,
+    list_runs,
+    show_run,
 )
 
 
@@ -89,6 +100,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print("Error: missing command after '--'.", file=sys.stderr)
         return 2
     resources = _resources_from_args(args)
+    if args.overlay:
+        store = Store(args.store) if args.store else Store()
+        for raw_ov in args.overlay:
+            ov = parse_overlay_spec(raw_ov)
+            mat = ov.materialize(store.sources_dir)
+            if mat.ro_mount not in resources.extra_mounts:
+                resources.extra_mounts.append(mat.ro_mount)
     result = run_ephemeral(
         command,
         resources=resources,
@@ -188,10 +206,112 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     return run_batch(Path(args.job_spec))
 
 
+def _load_runs_from_file(path: Path) -> list[Run]:
+    resolved = path.expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Experiment file not found: {resolved}")
+    spec = importlib.util.spec_from_file_location("_sb_experiment", resolved)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load experiment file: {resolved}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_sb_experiment"] = mod
+    spec.loader.exec_module(mod)
+
+    if hasattr(mod, "runs"):
+        runs = list(mod.runs)
+    elif hasattr(mod, "run"):
+        runs = [mod.run]
+    else:
+        raise ValueError(f"{resolved} must define a top-level 'run' or 'runs' variable.")
+    if not all(isinstance(r, Run) for r in runs):
+        raise TypeError(
+            f"{resolved}: 'run' / 'runs' entries must be spellbook.store.Run instances."
+        )
+    return runs
+
+
+def _cmd_submit(args: argparse.Namespace) -> int:
+    store = Store(args.store) if args.store else Store()
+    runs = _load_runs_from_file(Path(args.file))
+    if args.only:
+        runs = [r for r in runs if r.name == args.only]
+        if not runs:
+            print(f"Error: no Run named {args.only!r} in {args.file}", file=sys.stderr)
+            return 2
+
+    results: list[dict[str, Any]] = []
+    for run in runs:
+        res = run.submit(
+            store,
+            dry_run=args.dry_run,
+            skip_if_completed=args.skip_done,
+            after=args.after or None,
+        )
+        results.append(res)
+
+    if args.json:
+        _emit(results, as_json=True)
+    else:
+        for res in results:
+            if res.get("skipped"):
+                print(f"[skip] #{res['id']} {res['name']} (already completed)")
+            elif res.get("dry_run"):
+                print(f"[dry-run] #{res['id']} {res['name']} -> {res['launch_script']}")
+            else:
+                print(f"[submitted] #{res['id']} {res['name']} slurm={res['job_id']}")
+    return 0
+
+
+def _cmd_ls(args: argparse.Namespace) -> int:
+    store = Store(args.store) if args.store else Store()
+    rows = list_runs(store)
+    if args.json:
+        _emit(rows, as_json=True)
+        return 0
+    if not rows:
+        print(f"No runs found in {store.root}")
+        return 0
+    print(f"{'ID':<10} {'NAME':<22} {'KIND':<14} {'STATUS':<11} {'PARENT':<10} {'INPUTS'}")
+    for row in rows:
+        in_str = ",".join(f"{k}={v}" for k, v in row.get("input_refs", {}).items())
+        print(
+            f"#{row['id']:<9} {row['name']:<22} {row['kind']:<14} "
+            f"{row['status']:<11} {row.get('parent') or '-'!s:<10} {in_str}"
+        )
+    return 0
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    store = Store(args.store) if args.store else Store()
+    data = show_run(store, args.ref)
+    print(json.dumps(data, indent=2, sort_keys=True))
+    return 0
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    store = Store(args.store) if args.store else Store()
+    diff = diff_runs(store, args.ref_a, args.ref_b)
+    if args.json:
+        _emit(diff, as_json=True)
+    else:
+        print(format_diff(diff))
+    return 0
+
+
+def _cmd_tree(args: argparse.Namespace) -> int:
+    store = Store(args.store) if args.store else Store()
+    tree = lineage_tree(store, ref=args.ref)
+    if args.json:
+        _emit(tree, as_json=True)
+    else:
+        print(format_tree(tree))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sb",
-        description="Spellbook CLI — Alps/Slurm execution core for humans and agents.",
+        description="Spellbook CLI — Alps/Slurm execution core and hash-linked experiment store.",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -201,6 +321,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_resource_flags(p_run)
     p_run.add_argument("--alloc", default=None, help="Existing Slurm allocation job ID to reuse.")
+    p_run.add_argument(
+        "--overlay",
+        action="append",
+        default=[],
+        help="Source overlay: /opt/pkg=checkout_or_repo@ref[+patch:file] (repeatable).",
+    )
+    p_run.add_argument("--store", default=None, help="Override store root for overlay cache.")
     p_run.add_argument(
         "--no-log", action="store_true", help="Do not tee stdout/stderr to scratch log."
     )
@@ -250,6 +377,58 @@ def build_parser() -> argparse.ArgumentParser:
     p_alloc_stop.add_argument("--dry-run", action="store_true")
     p_alloc_stop.add_argument("--json", action="store_true")
     p_alloc_stop.set_defaults(func=_cmd_alloc_stop)
+
+    # sb submit
+    p_submit = sub.add_parser(
+        "submit", help="Prepare and submit tracked Run(s) from a Python file."
+    )
+    p_submit.add_argument("file", help="Python file defining top-level 'run' or 'runs'.")
+    p_submit.add_argument("--only", default=None, help="Submit only the Run with this name.")
+    p_submit.add_argument("--store", default=None, help="Override store root directory.")
+    p_submit.add_argument("--dry-run", action="store_true", help="Prepare & render without sbatch.")
+    p_submit.add_argument(
+        "--skip-done", action="store_true", help="Skip runs whose hash is already COMPLETED."
+    )
+    p_submit.add_argument(
+        "--after",
+        action="append",
+        default=[],
+        help="Add Slurm afterok dependency on a run hash or Slurm job ID (repeatable).",
+    )
+    p_submit.add_argument("--json", action="store_true")
+    p_submit.set_defaults(func=_cmd_submit)
+
+    # sb ls
+    p_ls = sub.add_parser("ls", help="List tracked runs in the experiment store.")
+    p_ls.add_argument("--store", default=None)
+    p_ls.add_argument("--json", action="store_true")
+    p_ls.set_defaults(func=_cmd_ls)
+
+    # sb show
+    p_show = sub.add_parser(
+        "show", help="Show the full manifest for a run hash (or hash@selector)."
+    )
+    p_show.add_argument("ref")
+    p_show.add_argument("--store", default=None)
+    p_show.add_argument("--json", action="store_true")
+    p_show.set_defaults(func=_cmd_show)
+
+    # sb diff
+    p_diff = sub.add_parser("diff", help="Diff two runs across semantic, exec, and env tiers.")
+    p_diff.add_argument("ref_a")
+    p_diff.add_argument("ref_b")
+    p_diff.add_argument("--store", default=None)
+    p_diff.add_argument("--json", action="store_true")
+    p_diff.set_defaults(func=_cmd_diff)
+
+    # sb tree
+    p_tree = sub.add_parser(
+        "tree", help="Display parent/input lineage tree for the store or a run."
+    )
+    p_tree.add_argument("ref", nargs="?", default=None)
+    p_tree.add_argument("--store", default=None)
+    p_tree.add_argument("--json", action="store_true")
+    p_tree.set_defaults(func=_cmd_tree)
 
     # sb _batch (internal compute-node entrypoint)
     p_batch = sub.add_parser("_batch", help=argparse.SUPPRESS)

@@ -10,6 +10,7 @@ from spellbook.runner.edf import (
     resolve_edf_input,
 )
 from spellbook.runner.hooks import AutoRequeue, Hook, ManifestTracker, SlackNotify, Vetnode
+from spellbook.runner.overlays import MaterializedOverlay, SourceOverlay, parse_overlay_spec
 from spellbook.runner.shims import RankShim, RayShim, TorchDistShim
 from spellbook.runner.slurm import (
     Job,
@@ -32,11 +33,13 @@ __all__ = [
     "JitCacheMode",
     "Job",
     "ManifestTracker",
+    "MaterializedOverlay",
     "RankShim",
     "RayShim",
     "ReadyCheck",
     "Resources",
     "SlackNotify",
+    "SourceOverlay",
     "Step",
     "TcpReady",
     "TorchDistShim",
@@ -47,6 +50,7 @@ __all__ = [
     "build_cache_env",
     "build_srun_command",
     "default_cache_root",
+    "parse_overlay_spec",
     "prepare_edf",
     "resolve_edf_input",
     "run_batch",
