@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from spellbook import Resources, Store, lineage_tree
+from spellbook import Debugpy, NsysProfile, Resources, Store, lineage_tree
 from spellbook.adapters import bridge, lm_eval, megatron, nemorl, vllm
 from spellbook.runner import HttpReady, RayShim, TorchDistShim
 
@@ -172,3 +172,32 @@ def test_adapter_validation_errors() -> None:
         bridge.export_hf("bad-ep", source="/ckpt", hf_model="/hf", tp=2, pp=2, ep=4)
     with pytest.raises(ValueError, match="at least one task"):
         lm_eval.evaluate("bad-eval", tasks=[], model="/m")
+
+
+def test_megatron_adapter_nsys_and_debugpy_preserve_semantic_hash(tmp_path: Path) -> None:
+    store = Store(tmp_path / "store")
+    edf = tmp_path / "megachonk.toml"
+    edf.write_text('image = "/capstor/megachonk.sqsh"\n')
+    cfg = {"num_layers": 6, "hidden_size": 512, "lr": 3e-4, "tp": 1, "bf16": True}
+    res = Resources(nodes=1, gpus_per_node=4, env=edf)
+
+    plain = megatron.train("tiny", cfg, resources=res).prepare(store)
+    profiled = megatron.train(
+        "tiny-prof",
+        cfg,
+        resources=res,
+        nsys=NsysProfile(ranks=[0], nic_metrics=True),
+        debugpy=Debugpy(port=5678, ranks=[0]),
+    ).prepare(store)
+
+    assert profiled.hashes.semantic == plain.hashes.semantic
+    assert profiled.hashes.exec != plain.hashes.exec
+    assert profiled.manifest["artifacts"]["nsys"] == str(profiled.run_dir / "outputs" / "nsys")
+    script = (profiled.run_dir / "steps" / "train.sh").read_text()
+    assert "${SB_DEBUGPY_ARGS:-}" in script
+    assert "--profile" in script
+    assert "--profile-ranks 0" in script
+    shim = profiled.job.steps[0].rank_shim
+    assert isinstance(shim, TorchDistShim)
+    assert shim.nsys is not None and shim.nsys.nic_metrics is True
+    assert shim.debugpy is not None and shim.debugpy.port == 5678

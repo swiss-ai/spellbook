@@ -7,7 +7,15 @@ import shlex
 from typing import Any
 
 from spellbook.megatron.flags import to_args as megatron_to_args
-from spellbook.runner import Hook, Resources, SourceOverlay, Step, TorchDistShim
+from spellbook.runner import (
+    Debugpy,
+    Hook,
+    NsysProfile,
+    Resources,
+    SourceOverlay,
+    Step,
+    TorchDistShim,
+)
 from spellbook.store import Run, Strictness
 
 # Keys that affect execution/numerics path rather than model/algorithm semantics.
@@ -49,6 +57,10 @@ _EXEC_KEYS = frozenset(
         "moe_token_dispatcher_type",
         "moe_grouped_gemm",
         "num_gpus",
+        "profile",
+        "profile_ranks",
+        "profile_step_start",
+        "profile_step_end",
     }
 )
 
@@ -79,12 +91,18 @@ def train(
     overlays: list[SourceOverlay] | None = None,
     numa_bind: bool = True,
     tmp_cache: bool = False,
+    nsys: NsysProfile | None = None,
+    debugpy: Debugpy | None = None,
     strictness: Strictness = "exec",
 ) -> Run:
     """Compile a Megatron-LM config dict into a tracked, hash-connected Layer 2 ``Run``."""
     cfg = dict(config)
     if data_path is not None:
         cfg["data_path"] = data_path
+    if nsys is not None:
+        cfg.setdefault("profile", True)
+        if nsys.ranks is not None:
+            cfg.setdefault("profile_ranks", list(nsys.ranks))
 
     spec, exec_spec = _split_spec_and_exec(cfg)
     cli_args = megatron_to_args(cfg)
@@ -99,16 +117,27 @@ def train(
         inputs["model"] = init_from
         load_snippet = ' --load "$SB_INPUT_MODEL"'
 
-    # Use inline rank script so $SB_RUN_DIR and $SB_INPUT_MODEL expand cleanly per run.
-    quoted_args = shlex.join(["python3", entrypoint, *cli_args])
-    bash_body = f'{quoted_args} --save "$SB_RUN_DIR/outputs/checkpoints"{load_snippet}\n'
+    # Use inline rank script so $SB_RUN_DIR, $SB_INPUT_MODEL, and optional $SB_DEBUGPY_ARGS expand cleanly.
+    quoted_rest = shlex.join([entrypoint, *cli_args])
+    bash_body = (
+        f"exec python3 ${{SB_DEBUGPY_ARGS:-}} {quoted_rest} "
+        f'--save "$SB_RUN_DIR/outputs/checkpoints"{load_snippet}\n'
+    )
 
     res = dataclasses.replace(resources) if resources is not None else Resources()
     step = Step(
         name="train",
         bash=bash_body,
-        rank_shim=TorchDistShim(numa_bind=numa_bind, tmp_cache=tmp_cache),
+        rank_shim=TorchDistShim(
+            numa_bind=numa_bind,
+            tmp_cache=tmp_cache,
+            nsys=nsys,
+            debugpy=debugpy,
+        ),
     )
+    artifacts: dict[str, str] = {}
+    if nsys is not None:
+        artifacts["nsys"] = nsys.output_dir or "nsys"
     return Run(
         name=name,
         kind="megatron.train",
@@ -122,4 +151,5 @@ def train(
         parent=parent,
         inputs=inputs,
         strictness=strictness,
+        artifacts=artifacts,
     )

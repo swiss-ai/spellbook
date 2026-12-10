@@ -13,12 +13,104 @@ from typing import Any
 
 
 @dataclasses.dataclass(frozen=True)
+class NsysProfile:
+    """Nsight Systems profiling wrapper applied per selected rank inside the container."""
+
+    output_dir: str | None = None
+    ranks: tuple[int, ...] | list[int] | None = None
+    trace: str = "cuda,nvtx,osrt"
+    capture_range: str | None = "cudaProfilerApi"
+    capture_range_end: str = "stop"
+    cuda_graph_trace: str = "node"
+    pytorch: str = "autograd-nvtx"
+    python_sampling: bool = False
+    nic_metrics: bool = False
+    tmpdir: str | None = None
+    extra_args: tuple[str, ...] | list[str] = ()
+    raw_args: tuple[str, ...] | list[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.ranks is not None:
+            object.__setattr__(self, "ranks", tuple(int(r) for r in self.ranks))
+        object.__setattr__(self, "extra_args", tuple(str(a) for a in self.extra_args))
+        if self.raw_args is not None:
+            object.__setattr__(self, "raw_args", tuple(str(a) for a in self.raw_args))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "output_dir": self.output_dir,
+            "ranks": list(self.ranks) if self.ranks is not None else None,
+            "trace": self.trace,
+            "capture_range": self.capture_range,
+            "capture_range_end": self.capture_range_end,
+            "cuda_graph_trace": self.cuda_graph_trace,
+            "pytorch": self.pytorch,
+            "python_sampling": self.python_sampling,
+            "nic_metrics": self.nic_metrics,
+            "tmpdir": self.tmpdir,
+            "extra_args": list(self.extra_args),
+            "raw_args": list(self.raw_args) if self.raw_args is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> NsysProfile | None:
+        if data is None:
+            return None
+        return cls(
+            output_dir=data.get("output_dir"),
+            ranks=data.get("ranks"),
+            trace=str(data.get("trace", "cuda,nvtx,osrt")),
+            capture_range=data.get("capture_range", "cudaProfilerApi"),
+            capture_range_end=str(data.get("capture_range_end", "stop")),
+            cuda_graph_trace=str(data.get("cuda_graph_trace", "node")),
+            pytorch=str(data.get("pytorch", "autograd-nvtx")),
+            python_sampling=bool(data.get("python_sampling", False)),
+            nic_metrics=bool(data.get("nic_metrics", False)),
+            tmpdir=data.get("tmpdir"),
+            extra_args=list(data.get("extra_args", [])),
+            raw_args=data.get("raw_args"),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class Debugpy:
+    """Attach ``python -m debugpy --listen 0.0.0.0:<port+rank>`` on selected rank(s)."""
+
+    port: int = 5678
+    ranks: tuple[int, ...] | list[int] | None = (0,)
+    wait_for_client: bool = True
+
+    def __post_init__(self) -> None:
+        if self.ranks is not None:
+            object.__setattr__(self, "ranks", tuple(int(r) for r in self.ranks))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "port": self.port,
+            "ranks": list(self.ranks) if self.ranks is not None else None,
+            "wait_for_client": self.wait_for_client,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> Debugpy | None:
+        if data is None:
+            return None
+        return cls(
+            port=int(data.get("port", 5678)),
+            ranks=data.get("ranks"),
+            wait_for_client=bool(data.get("wait_for_client", True)),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class TorchDistShim:
-    """Normalize Slurm rank env vars, optional NUMA bind, and per-rank /tmp caches."""
+    """Normalize Slurm rank env vars, optional NUMA bind, per-rank /tmp caches, nsys, and debugpy."""
 
     numa_bind: bool = False
     tmp_cache: bool = False
     master_port: int = 29500
+    nsys: NsysProfile | None = None
+    debugpy: Debugpy | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -26,19 +118,26 @@ class TorchDistShim:
             "numa_bind": self.numa_bind,
             "tmp_cache": self.tmp_cache,
             "master_port": self.master_port,
+            "nsys": self.nsys.to_dict() if self.nsys is not None else None,
+            "debugpy": self.debugpy.to_dict() if self.debugpy is not None else None,
         }
 
     def render(self) -> str:
+        nsys_cfg = self.nsys.to_dict() if self.nsys is not None else None
+        debugpy_cfg = self.debugpy.to_dict() if self.debugpy is not None else None
         return f'''#!/usr/bin/env python3
 """Auto-generated stdlib-only rank shim (TorchDistShim)."""
 import os
+import shlex
 import shutil
 import sys
 
 rank = os.environ.get("SLURM_PROCID", "0")
+rank_int = int(rank)
 local_rank = os.environ.get("SLURM_LOCALID", "0")
 world_size = os.environ.get("SLURM_NTASKS", "1")
 node_rank = os.environ.get("SLURM_NODEID", "0")
+job_id = os.environ.get("SLURM_JOB_ID", "local")
 
 os.environ.setdefault("RANK", rank)
 os.environ.setdefault("LOCAL_RANK", local_rank)
@@ -47,7 +146,6 @@ os.environ.setdefault("NODE_RANK", node_rank)
 os.environ.setdefault("MASTER_PORT", "{self.master_port}")
 
 if {self.tmp_cache!r}:
-    job_id = os.environ.get("SLURM_JOB_ID", "local")
     rank_tmp = f"/tmp/sb-cache-{{job_id}}-r{{local_rank}}"
     for env_key, subdir in (
         ("CUDA_CACHE_PATH", "cuda"),
@@ -66,12 +164,64 @@ try:
     sep = sys.argv.index("--")
 except ValueError:
     raise SystemExit("rank_shim: missing '--' separator before target command")
-cmd = sys.argv[sep + 1 :]
+cmd = list(sys.argv[sep + 1 :])
 if not cmd:
     raise SystemExit("rank_shim: empty target command")
 
+debugpy_cfg = {debugpy_cfg!r}
+if debugpy_cfg is not None:
+    d_ranks = debugpy_cfg["ranks"]
+    if d_ranks is None or rank_int in d_ranks:
+        listen_port = int(debugpy_cfg["port"]) + rank_int
+        debug_args = ["-m", "debugpy", "--listen", f"0.0.0.0:{{listen_port}}"]
+        if debugpy_cfg["wait_for_client"]:
+            debug_args.append("--wait-for-client")
+        os.environ["SB_DEBUGPY_ARGS"] = shlex.join(debug_args)
+        if os.path.basename(cmd[0]).startswith("python"):
+            cmd = [cmd[0], *debug_args, *cmd[1:]]
+
+nsys_cfg = {nsys_cfg!r}
+if nsys_cfg is not None:
+    os.environ.setdefault("NVTE_NVTX_ENABLED", "1")
+    n_ranks = nsys_cfg["ranks"]
+    if n_ranks is None or rank_int in n_ranks:
+        run_dir = os.environ.get("SB_RUN_DIR", ".")
+        out_dir = nsys_cfg["output_dir"] or os.path.join(run_dir, "outputs", "nsys")
+        os.makedirs(out_dir, exist_ok=True)
+        nsys_tmp = nsys_cfg["tmpdir"] or f"/tmp/sb-nsys-{{job_id}}-r{{local_rank}}"
+        os.makedirs(nsys_tmp, exist_ok=True)
+        os.environ["NSYS_TMPDIR"] = nsys_tmp
+        out_prefix = os.path.join(out_dir, f"nsys-job{{job_id}}-rank{{rank}}")
+        if nsys_cfg["raw_args"] is not None:
+            nsys_cmd = ["nsys", "profile", *nsys_cfg["raw_args"], "-o", out_prefix]
+        else:
+            nsys_cmd = [
+                "nsys",
+                "profile",
+                "--sample=none",
+                "--cpuctxsw=none",
+                "-t",
+                nsys_cfg["trace"],
+                f"--cuda-graph-trace={{nsys_cfg['cuda_graph_trace']}}",
+                f"--pytorch={{nsys_cfg['pytorch']}}",
+                f"--python-sampling={{'true' if nsys_cfg['python_sampling'] else 'false'}}",
+                f"--nic-metrics={{'true' if nsys_cfg['nic_metrics'] else 'false'}}",
+                "--stats=false",
+                "-f",
+                "true",
+                "-x",
+                "true",
+            ]
+            if nsys_cfg["capture_range"]:
+                nsys_cmd += [
+                    f"--capture-range={{nsys_cfg['capture_range']}}",
+                    f"--capture-range-end={{nsys_cfg['capture_range_end']}}",
+                ]
+            nsys_cmd += [*nsys_cfg["extra_args"], "-o", out_prefix]
+        cmd = [*nsys_cmd, *cmd]
+
 if {self.numa_bind!r} and shutil.which("numactl"):
-    cmd = ["numactl", f"--cpunodebind={{local_rank}}", *cmd]
+    cmd = ["numactl", f"--cpunodebind={{local_rank}}", f"--membind={{local_rank}}", *cmd]
 
 os.execvp(cmd[0], cmd)
 '''
@@ -359,6 +509,8 @@ def shim_from_dict(data: dict[str, Any] | None) -> RankShim | None:
             numa_bind=bool(data.get("numa_bind", False)),
             tmp_cache=bool(data.get("tmp_cache", False)),
             master_port=int(data.get("master_port", 29500)),
+            nsys=NsysProfile.from_dict(data.get("nsys")),
+            debugpy=Debugpy.from_dict(data.get("debugpy")),
         )
     if kind == "ray":
         return RayShim(

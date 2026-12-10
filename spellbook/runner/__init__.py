@@ -11,7 +11,7 @@ from spellbook.runner.edf import (
 )
 from spellbook.runner.hooks import AutoRequeue, Hook, ManifestTracker, Vetnode
 from spellbook.runner.overlays import MaterializedOverlay, SourceOverlay, parse_overlay_spec
-from spellbook.runner.shims import RankShim, RayShim, TorchDistShim
+from spellbook.runner.shims import Debugpy, NsysProfile, RankShim, RayShim, TorchDistShim
 from spellbook.runner.slurm import (
     Job,
     Resources,
@@ -27,6 +27,7 @@ __all__ = [
     "DEFAULT_MEGACHONK_EDF",
     "AutoRequeue",
     "BatchContext",
+    "Debugpy",
     "FileReady",
     "Hook",
     "HttpReady",
@@ -34,6 +35,7 @@ __all__ = [
     "Job",
     "ManifestTracker",
     "MaterializedOverlay",
+    "NsysProfile",
     "RankShim",
     "RayShim",
     "ReadyCheck",

@@ -13,8 +13,10 @@ import pytest
 
 from spellbook.runner import (
     AutoRequeue,
+    Debugpy,
     Job,
     ManifestTracker,
+    NsysProfile,
     RayShim,
     Resources,
     Step,
@@ -226,6 +228,88 @@ def test_torch_dist_shim_executes_and_sets_rank_env(tmp_path: Path) -> None:
     assert out["WORLD_SIZE"] == "8"
     assert out["MASTER_PORT"] == "29600"
     assert out["TRITON_CACHE_DIR"] == "/tmp/sb-cache-99999-r1/triton"
+
+
+def test_torch_dist_shim_nsys_and_debugpy_rank_filtering(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    nsys_log = tmp_path / "nsys_argv.json"
+    fake_nsys = fake_bin / "nsys"
+    fake_nsys.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"with open({str(nsys_log)!r}, 'w') as fh:\n"
+        "    json.dump({'argv': sys.argv[1:], 'nvtx': os.environ.get('NVTE_NVTX_ENABLED'), 'tmpdir': os.environ.get('NSYS_TMPDIR'), 'debugpy': os.environ.get('SB_DEBUGPY_ARGS')}, fh)\n"
+    )
+    fake_nsys.chmod(0o755)
+
+    shim = TorchDistShim(
+        nsys=NsysProfile(ranks=[1], nic_metrics=True, python_sampling=True),
+        debugpy=Debugpy(port=5700, ranks=[1], wait_for_client=True),
+    )
+    # Round-trip serialization check
+    from spellbook.runner.shims import shim_from_dict
+
+    assert shim_from_dict(shim.to_dict()) == shim
+    shim_path = shim.write(tmp_path / "rank_shim.py")
+
+    # Rank 1 is selected for both nsys and debugpy.
+    env_r1 = dict(os.environ)
+    env_r1.update(
+        {
+            "PATH": f"{fake_bin}:{env_r1.get('PATH', '')}",
+            "SB_RUN_DIR": str(tmp_path / "run"),
+            "SLURM_PROCID": "1",
+            "SLURM_LOCALID": "1",
+            "SLURM_NTASKS": "4",
+            "SLURM_JOB_ID": "555",
+        }
+    )
+    subprocess.run(
+        [sys.executable, str(shim_path), "--", "python3", "train.py", "--lr", "1e-4"],
+        env=env_r1,
+        check=True,
+    )
+    recorded = json.loads(nsys_log.read_text())
+    assert recorded["nvtx"] == "1"
+    assert recorded["tmpdir"] == "/tmp/sb-nsys-555-r1"
+    assert recorded["debugpy"] == "-m debugpy --listen 0.0.0.0:5701 --wait-for-client"
+    assert "--nic-metrics=true" in recorded["argv"]
+    assert "--python-sampling=true" in recorded["argv"]
+    assert "--capture-range=cudaProfilerApi" in recorded["argv"]
+    assert recorded["argv"][-9:] == [
+        "python3",
+        "-m",
+        "debugpy",
+        "--listen",
+        "0.0.0.0:5701",
+        "--wait-for-client",
+        "train.py",
+        "--lr",
+        "1e-4",
+    ]
+
+    # Rank 0 is NOT selected: skips nsys and debugpy, executes target directly.
+    nsys_log.unlink()
+    env_r0 = dict(env_r1)
+    env_r0["SLURM_PROCID"] = "0"
+    env_r0["SLURM_LOCALID"] = "0"
+    res_r0 = subprocess.run(
+        [
+            sys.executable,
+            str(shim_path),
+            "--",
+            sys.executable,
+            "-c",
+            "import os; print(os.environ.get('SB_DEBUGPY_ARGS', 'NONE'))",
+        ],
+        env=env_r0,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_r0.stdout.strip() == "NONE"
+    assert not nsys_log.exists()
 
 
 def test_ray_shim_defaults_to_one_rank_per_node_and_strips_slurm_env(tmp_path: Path) -> None:
