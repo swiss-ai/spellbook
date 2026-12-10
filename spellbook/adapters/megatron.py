@@ -70,6 +70,7 @@ def train(
     *,
     resources: Resources | None = None,
     entrypoint: str = "/opt/megatron-lm/pretrain_gpt.py",
+    parent: str | Run | None = None,
     init_from: str | Run | None = None,
     data_path: str | None = None,
     extra_args: list[str] | None = None,
@@ -118,6 +119,7 @@ def train(
         env=dict(env or {}),
         hooks=list(hooks or []),
         overlays=list(overlays or []),
+        parent=parent,
         inputs=inputs,
         strictness=strictness,
     )

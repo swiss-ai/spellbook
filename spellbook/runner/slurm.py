@@ -33,12 +33,20 @@ def default_scratch_tmp(subdir: str) -> Path:
     return Path("/tmp") / f"sb-{user}" / subdir
 
 
+def _default_account() -> str | None:
+    return os.environ.get("SB_ACCOUNT") or os.environ.get("SBATCH_ACCOUNT") or None
+
+
+def _default_partition() -> str | None:
+    return os.environ.get("SB_PARTITION") or os.environ.get("SBATCH_PARTITION") or None
+
+
 @dataclasses.dataclass
 class Resources:
     """Slurm allocation and container defaults for Alps GH200 jobs."""
 
-    account: str = "infra01"
-    partition: str = "preemptable"
+    account: str | None = dataclasses.field(default_factory=_default_account)
+    partition: str | None = dataclasses.field(default_factory=_default_partition)
     nodes: int = 1
     gpus_per_node: int = 4
     ranks_per_node: int | None = None
@@ -107,8 +115,8 @@ class Resources:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Resources:
         return cls(
-            account=data.get("account", "infra01"),
-            partition=data.get("partition", "preemptable"),
+            account=data.get("account"),
+            partition=data.get("partition"),
             nodes=int(data.get("nodes", 1)),
             gpus_per_node=int(data.get("gpus_per_node", 4)),
             ranks_per_node=data.get("ranks_per_node"),
@@ -146,11 +154,11 @@ def build_srun_command(
         cmd.append(f"--jobid={job_id}")
 
     if include_allocation_flags:
-        cmd += [
-            f"--account={resources.account}",
-            f"--partition={resources.partition}",
-            f"--time={resources.time}",
-        ]
+        if resources.account:
+            cmd.append(f"--account={resources.account}")
+        if resources.partition:
+            cmd.append(f"--partition={resources.partition}")
+        cmd.append(f"--time={resources.time}")
         if resources.exclusive:
             cmd.append("--exclusive")
         if resources.qos:
@@ -273,10 +281,12 @@ class Job:
 
     def sbatch_directives(self, log_dir: Path) -> list[str]:
         res = self.resources
-        flags = [
-            f"--job-name={self.name}",
-            f"--account={res.account}",
-            f"--partition={res.partition}",
+        flags = [f"--job-name={self.name}"]
+        if res.account:
+            flags.append(f"--account={res.account}")
+        if res.partition:
+            flags.append(f"--partition={res.partition}")
+        flags += [
             f"--nodes={res.nodes}",
             f"--time={res.time}",
             f"--output={log_dir}/slurm-%j.out",
@@ -576,8 +586,12 @@ def alloc_start(
         "sbatch",
         "--parsable",
         f"--job-name={name}",
-        f"--account={res.account}",
-        f"--partition={res.partition}",
+    ]
+    if res.account:
+        sbatch_cmd.append(f"--account={res.account}")
+    if res.partition:
+        sbatch_cmd.append(f"--partition={res.partition}")
+    sbatch_cmd += [
         f"--nodes={res.nodes}",
         f"--time={res.time}",
         f"--output={alloc_dir}/alloc-%j.out",

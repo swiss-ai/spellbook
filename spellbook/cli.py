@@ -35,8 +35,14 @@ from spellbook.store.query import (
 
 
 def _add_resource_flags(parser: argparse.ArgumentParser, *, default_time: str = "01:00:00") -> None:
-    parser.add_argument("--account", default="infra01")
-    parser.add_argument("--partition", default="preemptable")
+    parser.add_argument(
+        "--account",
+        default=os.environ.get("SB_ACCOUNT") or os.environ.get("SBATCH_ACCOUNT"),
+    )
+    parser.add_argument(
+        "--partition",
+        default=os.environ.get("SB_PARTITION") or os.environ.get("SBATCH_PARTITION"),
+    )
     parser.add_argument("--nodes", type=int, default=1)
     parser.add_argument("--gpus", "--gpus-per-node", dest="gpus", type=int, default=4)
     parser.add_argument("--ranks-per-node", type=int, default=None)
