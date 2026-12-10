@@ -1,85 +1,116 @@
-"""Spellbook v2 quickstart — hash-connected training, ablations, and custom steps.
+"""Spellbook v2 quickstart — tiny 1-node (4-GPU) runnable Megatron example.
+
+Uses Megatron's ``--mock-data`` and ``NullTokenizer`` so every run fits on a single
+Alps GH200 node in a couple of minutes without external datasets or checkpoints.
 
 Dry-run from the repo root:
     uv run sb submit examples/v2_quickstart.py --dry-run
     uv run sb ls
     uv run sb tree
-    uv run sb diff <base_hash> <fp8_hash>
+    uv run sb diff <base_hash> <tp2_hash>
+
+Submit a single run live (with your Slurm defaults or SB_ACCOUNT/SB_PARTITION):
+    uv run sb submit examples/v2_quickstart.py --only tiny-base
 """
 
 from __future__ import annotations
 
+import os
+
 from spellbook import AutoRequeue, Resources, Run, Step, Vetnode
-from spellbook.adapters import bridge, lm_eval, megatron
+from spellbook.adapters import megatron
 
-# Default Alps resources (account/partition default to Slurm or $SB_ACCOUNT / $SB_PARTITION).
-ALPS = Resources(nodes=2, gpus_per_node=4, time="02:00:00", env="megachonk")
+# Single-node (4-GPU) Alps resources; account/partition inherit Slurm or $SB_ACCOUNT/$SB_PARTITION.
+SINGLE_NODE = Resources(nodes=1, gpus_per_node=4, time="00:15:00", env="megachonk")
+MEGATRON_SCRIPT = os.environ.get("MEGATRON_ENTRYPOINT", "/opt/megatron-lm/pretrain_gpt.py")
 
-# 1. Base Megatron training run (parallelism/precision auto-classified into exec_spec).
-BASE_CFG = {
-    "num_layers": 32,
-    "hidden_size": 4096,
-    "num_attention_heads": 32,
-    "seq_length": 4096,
+# Tiny ~45M dense GPT model with mock data — fast enough to test end-to-end on 1 node.
+TINY_CFG = {
+    "num_layers": 6,
+    "hidden_size": 512,
+    "ffn_hidden_size": 1376,
+    "num_attention_heads": 8,
+    "num_query_groups": 4,
+    "group_query_attention": True,
+    "seq_length": 1024,
+    "max_position_embeddings": 1024,
+    "vocab_size": 32000,
+    "tokenizer_type": "NullTokenizer",
+    "position_embedding_type": "rope",
+    "normalization": "RMSNorm",
+    "swiglu": True,
+    "untie_embeddings_and_output_weights": True,
+    "disable_bias_linear": True,
+    "mock_data": True,
     "lr": 3e-4,
-    "tp": 2,
-    "pp": 2,
-    "ep": 2,
-    "mbs": 1,
-    "gbs": 256,
+    "min_lr": 3e-5,
+    "lr_decay_style": "cosine",
+    "lr_warmup_iters": 2,
+    "train_iters": 20,
+    "eval_iters": 0,
+    "save_interval": 10,
+    "log_interval": 1,
+    "tp": 1,
+    "pp": 1,
+    "mbs": 2,
+    "gbs": 16,
     "bf16": True,
+    "use_distributed_optimizer": True,
 }
 
+# 1. Base run (DP=4 across the 4 GPUs).
 base = megatron.train(
-    "apertus-8b-base",
-    BASE_CFG,
-    resources=ALPS,
+    "tiny-base",
+    TINY_CFG,
+    entrypoint=MEGATRON_SCRIPT,
+    resources=SINGLE_NODE,
     hooks=[Vetnode(), AutoRequeue()],
     strictness="exec",
 )
 
-# 2. Ablation linked by parent hash — re-renders Megatron flags cleanly with FP8 enabled.
-fp8 = megatron.train(
-    "apertus-8b-fp8",
-    {**BASE_CFG, "bf16": False, "fp8_format": "hybrid"},
+# 2. Parallelism variation (TP=2, DP=2): same semantic_hash as base, distinct exec_hash!
+tp2 = megatron.train(
+    "tiny-tp2",
+    {**TINY_CFG, "tp": 2},
     parent=base,
-    resources=ALPS,
+    entrypoint=MEGATRON_SCRIPT,
+    resources=SINGLE_NODE,
     hooks=[Vetnode(), AutoRequeue()],
     strictness="exec",
 )
 
-# 3. Downstream stages (can also live in separate files referencing the hash string directly).
-export = bridge.export_hf(
-    "apertus-8b-fp8-export",
-    source=fp8,
-    hf_model="/capstor/store/cscs/swissai/infra01/apertus_checkpoints/ref",
-    tp=1,
-    pp=1,
-    ep=4,
-    resources=Resources(nodes=1, gpus_per_node=4, time="01:00:00", env="megachonk"),
+# 3. Hyperparameter ablation (higher LR): distinct semantic_hash and exec_hash.
+lr_high = megatron.train(
+    "tiny-lr1e3",
+    {**TINY_CFG, "lr": 1e-3, "min_lr": 1e-4},
+    parent=base,
+    entrypoint=MEGATRON_SCRIPT,
+    resources=SINGLE_NODE,
+    hooks=[Vetnode(), AutoRequeue()],
+    strictness="exec",
 )
 
-eval_mmlu = lm_eval.evaluate(
-    "apertus-8b-fp8-mmlu",
-    tasks=["mmlu", "gsm8k"],
-    model=export,
-    resources=Resources(nodes=1, gpus_per_node=4, time="01:00:00", env="megachonk"),
-)
-
-# 4. Custom host bash + container srun step without editing Spellbook core.
-custom_probe = Run(
-    name="custom-probe",
+# 4. Downstream inspection step linked to base by hash (runs host bash + container Python).
+inspect_ckpt = Run(
+    name="tiny-inspect",
     kind="diagnostic",
-    inputs={"model": export},
+    inputs={"model": base},
     steps=[
-        Step("host-info", host=True, bash='echo "Nodes: $SLURM_NODELIST | Model: $SB_INPUT_MODEL"'),
         Step(
-            "gpu-check",
-            wait_for=["host-info"],
-            python='import os, torch; print(os.environ.get("SLURM_PROCID"), torch.cuda.device_count())',
+            "list-ckpts",
+            host=True,
+            bash='echo "Inspecting checkpoints from $SB_INPUT_MODEL" && ls -la "$SB_INPUT_MODEL"',
+        ),
+        Step(
+            "gpu-probe",
+            wait_for=["list-ckpts"],
+            python=(
+                "import os, torch; "
+                'print("rank", os.environ.get("SLURM_PROCID"), torch.cuda.get_device_name(0))'
+            ),
         ),
     ],
-    resources=Resources(nodes=1, gpus_per_node=4, time="00:10:00", env="megachonk"),
+    resources=Resources(nodes=1, gpus_per_node=4, time="00:05:00", env="megachonk"),
 )
 
-runs = [base, fp8, export, eval_mmlu, custom_probe]
+runs = [base, tp2, lr_high, inspect_ckpt]
