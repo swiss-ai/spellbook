@@ -2,6 +2,7 @@
 
 from spellbook.runner.batch import BatchContext, run_batch
 from spellbook.runner.edf import (
+    DEFAULT_EDF,
     DEFAULT_MEGACHONK_EDF,
     JitCacheMode,
     build_cache_env,
@@ -24,6 +25,7 @@ from spellbook.runner.slurm import (
 from spellbook.runner.step import FileReady, HttpReady, ReadyCheck, Step, TcpReady
 
 __all__ = [
+    "DEFAULT_EDF",
     "DEFAULT_MEGACHONK_EDF",
     "AutoRequeue",
     "BatchContext",

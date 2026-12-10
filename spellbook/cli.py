@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from spellbook.runner.batch import run_batch
-from spellbook.runner.edf import DEFAULT_MEGACHONK_EDF, JitCacheMode
+from spellbook.runner.edf import DEFAULT_EDF, JitCacheMode
 from spellbook.runner.overlays import parse_overlay_spec
 from spellbook.runner.slurm import (
     Resources,
@@ -52,9 +52,7 @@ def _add_resource_flags(parser: argparse.ArgumentParser, *, default_time: str = 
     parser.add_argument("--reservation", default=None)
     parser.add_argument("--exclude", default=None)
     parser.add_argument("--no-exclusive", action="store_true")
-    parser.add_argument(
-        "--env", default=DEFAULT_MEGACHONK_EDF, help="EDF .toml, alias, or image URI"
-    )
+    parser.add_argument("--env", default=DEFAULT_EDF, help="EDF .toml, alias, or image URI")
     parser.add_argument(
         "--no-container", action="store_true", help="Run directly on host without EDF"
     )

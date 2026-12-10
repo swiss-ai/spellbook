@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from spellbook.runner.edf import (
-    DEFAULT_MEGACHONK_EDF,
+    DEFAULT_EDF,
     JitCacheMode,
     build_cache_env,
     prepare_edf,
@@ -58,7 +58,7 @@ class Resources:
     qos: str | None = None
     reservation: str | None = None
     exclude: str | None = None
-    env: str | Path | None = DEFAULT_MEGACHONK_EDF
+    env: str | Path | None = DEFAULT_EDF
     extra_mounts: list[str] = dataclasses.field(default_factory=list)
     jit_cache: JitCacheMode = "ritom"
     sbatch_args: list[str] = dataclasses.field(default_factory=list)

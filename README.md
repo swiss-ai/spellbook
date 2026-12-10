@@ -54,8 +54,8 @@ Options:
 The library-agnostic Layer 1 Slurm runner works for both throwaway human/agent `srun`s and multi-step `sbatch` jobs:
 
 ```bash
-# Throwaway GPU run with Alps defaults, EDF mounts, and Ritom caches
-uv run sb run --gpus 4 --env megachonk --json -- pytest -q
+# Throwaway GPU run with Alps defaults (containers/megatron/apertus2-megatron.toml) and Ritom caches
+uv run sb run --gpus 4 --json -- pytest -q
 
 # Reuse one interactive allocation across repeated runs
 ALLOC=$(uv run sb alloc start --nodes 1 --time 05:00:00)

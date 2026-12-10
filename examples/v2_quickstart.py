@@ -22,7 +22,8 @@ from spellbook import AutoRequeue, Resources, Run, SourceOverlay, Step, Vetnode
 from spellbook.adapters import megatron
 
 # Single-node (4-GPU) Alps resources; account/partition inherit Slurm or $SB_ACCOUNT/$SB_PARTITION.
-SINGLE_NODE = Resources(nodes=1, gpus_per_node=4, time="00:15:00", env="megachonk")
+# Uses the default Apertus2 Megatron EDF (containers/megatron/apertus2-megatron.toml).
+SINGLE_NODE = Resources(nodes=1, gpus_per_node=4, time="00:15:00")
 MEGATRON_SCRIPT = os.environ.get("MEGATRON_ENTRYPOINT", "/opt/megatron-lm/pretrain_gpt.py")
 
 # Mount a local Megatron-LM checkout read-only into /opt/megatron-lm when available.
@@ -125,7 +126,7 @@ inspect_ckpt = Run(
             ),
         ),
     ],
-    resources=Resources(nodes=1, gpus_per_node=4, time="00:05:00", env="megachonk"),
+    resources=Resources(nodes=1, gpus_per_node=4, time="00:05:00"),
 )
 
 runs = [base, tp2, lr_high, inspect_ckpt]

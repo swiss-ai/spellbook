@@ -1,0 +1,29 @@
+# Default Alps GH200 Megatron-LM EDF, aligned with Megatron-LM-MoE
+# tests/test_utils/recipes/gh200/environment.toml (alps-extended-images PR #70).
+image = "jfrog.svc.cscs.ch/docker-group-csstaff/alps-images/apertus-2-megatron:alps7-dev-2ad6438fcb3dcc94f513b1733a4ccd2b"
+
+mounts = [
+    "/capstor/",
+    "/iopsstor/",
+    "/ritom/",
+    "${HOME}:${HOME}",
+]
+
+workdir = "${PWD}"
+writable = true
+entrypoint = true
+
+[env]
+PATH = "/usr/local/lib/python3.12/dist-packages/torch_tensorrt/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/mpi/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/ucx/bin:/opt/amazon/efa/bin:/opt/tensorrt/bin"
+UCCL_EP_TRANSPORT = "cxi"
+# Four GPUs per node: the two-node combine kernel needs an RDMA send chunk of at least 8.
+UCCL_EP_COMBINE_CONFIG = "20,4,256,8,128"
+PMIX_MCA_psec = "native"
+NCCL_PXN_DISABLE = "1"
+NCCL_CROSS_NIC = "0"
+# GH200 Alps nodes do not support NVLS multicast; keep optimized inference on NCCL fallback.
+UNIT_TEST_DISABLE_TRITON_NVLS = "true"
+
+[annotations]
+com.hooks.cxi.enabled = "false"
+com.hooks.netstack.source = "artifact"

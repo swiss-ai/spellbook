@@ -10,11 +10,17 @@ from typing import Any, Literal
 
 JitCacheMode = Literal["ritom", "tmp"]
 
+DEFAULT_EDF = str(
+    Path(__file__).resolve().parents[2] / "containers" / "megatron" / "apertus2-megatron.toml"
+)
+
 DEFAULT_MEGACHONK_EDF = (
     "/capstor/store/cscs/swissai/infra01/users/gfu/img/alps-pytorch2512-megachonk.toml"
 )
 
 EDF_ALIASES: dict[str, str] = {
+    "megatron": DEFAULT_EDF,
+    "apertus2-megatron": DEFAULT_EDF,
     "megachonk": DEFAULT_MEGACHONK_EDF,
 }
 
