@@ -127,6 +127,8 @@ def test_mermaid_and_html_renderers_and_cli(
     assert html_doc.startswith("<!DOCTYPE html>")
     assert "Spellbook Experiment DAG" in html_doc
     assert "Copy Mermaid" in html_doc
+    assert 'data-theme="dark"' in html_doc
+    assert 'id="theme-toggle"' in html_doc
     assert "https://" not in html_doc  # zero external CDNs
     assert "<script src=" not in html_doc and "<link " not in html_doc
     assert ids["merged"] in html_doc

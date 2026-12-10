@@ -252,9 +252,11 @@ def format_html(dag: dict[str, Any]) -> str:
 <title>Spellbook Experiment DAG</title>
 <style>
   :root {{
+    color-scheme: light;
     --paper: #F6F7F4;
     --grid: #E4E8EC;
     --surface: #FFFFFF;
+    --hint-bg: rgba(255, 255, 255, 0.92);
     --ink: #16202A;
     --muted: #5B6B7A;
     --rule: #D6DCE2;
@@ -266,11 +268,44 @@ def format_html(dag: dict[str, Any]) -> str:
     --err-bg: #FBEAEC;
     --idle: #687785;
     --idle-bg: #EFF2F5;
+    --node-prepared: #FFFFFF;
+    --edge-input: #5B6B7A;
+    --edge-parent: #8D9AA6;
+    --pill-bg: #F6F7F4;
+    --pill-stroke: #D6DCE2;
+    --pill-text: #435364;
     --select: #16202A;
     --compare: #8A4B08;
     --compare-bg: #FEF4E6;
     --font-ui: "IBM Plex Sans", "Inter", system-ui, -apple-system, sans-serif;
     --font-mono: "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }}
+  :root[data-theme="dark"] {{
+    color-scheme: dark;
+    --paper: #0F141A;
+    --grid: #1A232D;
+    --surface: #161E27;
+    --hint-bg: rgba(22, 30, 39, 0.92);
+    --ink: #E6EDF3;
+    --muted: #8B9AA8;
+    --rule: #283442;
+    --ok: #48C794;
+    --ok-bg: #122B23;
+    --active: #67A7F9;
+    --active-bg: #13253D;
+    --err: #F06A70;
+    --err-bg: #34171B;
+    --idle: #93A2B1;
+    --idle-bg: #1E2834;
+    --node-prepared: #161E27;
+    --edge-input: #7D8E9E;
+    --edge-parent: #536273;
+    --pill-bg: #161E27;
+    --pill-stroke: #2D3B4A;
+    --pill-text: #C2CDD8;
+    --select: #E6EDF3;
+    --compare: #E5A04B;
+    --compare-bg: #2E2212;
   }}
   * {{ box-sizing: border-box; }}
   html, body {{
@@ -393,7 +428,7 @@ def format_html(dag: dict[str, Any]) -> str:
     padding: 5px 10px;
     border: 1px solid var(--rule);
     border-radius: 6px;
-    background: rgba(255, 255, 255, 0.92);
+    background: var(--hint-bg);
     color: var(--muted);
     font-size: 12px;
     pointer-events: none;
@@ -551,6 +586,7 @@ def format_html(dag: dict[str, Any]) -> str:
         <button class="btn" data-status="PREPARED">Prepared</button>
       </div>
       <button id="copy-mermaid" class="btn">Copy Mermaid</button>
+      <button id="theme-toggle" class="btn" aria-label="Toggle color theme">Dark</button>
     </div>
   </header>
 
@@ -586,12 +622,44 @@ const COL_GAP = 108;
 const ROW_GAP = 32;
 const PAD = 48;
 
-const STATUS_STYLE = {{
-  completed: {{ fill: "#E6F4EE", stroke: "#1B7A56", dot: "#1B7A56" }},
-  running:   {{ fill: "#E8F0FC", stroke: "#1D5FB8", dot: "#1D5FB8" }},
-  failed:    {{ fill: "#FBEAEC", stroke: "#C03238", dot: "#C03238" }},
-  prepared:  {{ fill: "#FFFFFF", stroke: "#687785", dot: "#687785" }},
-}};
+function cssVar(name) {{
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}}
+
+function getThemePalette() {{
+  return {{
+    ink: cssVar("--ink"),
+    muted: cssVar("--muted"),
+    select: cssVar("--select"),
+    compare: cssVar("--compare"),
+    compareBg: cssVar("--compare-bg"),
+    edgeInput: cssVar("--edge-input"),
+    edgeParent: cssVar("--edge-parent"),
+    pillBg: cssVar("--pill-bg"),
+    pillStroke: cssVar("--pill-stroke"),
+    pillText: cssVar("--pill-text"),
+    status: {{
+      completed: {{ fill: cssVar("--ok-bg"), stroke: cssVar("--ok"), dot: cssVar("--ok") }},
+      running:   {{ fill: cssVar("--active-bg"), stroke: cssVar("--active"), dot: cssVar("--active") }},
+      failed:    {{ fill: cssVar("--err-bg"), stroke: cssVar("--err"), dot: cssVar("--err") }},
+      prepared:  {{ fill: cssVar("--node-prepared"), stroke: cssVar("--idle"), dot: cssVar("--idle") }},
+    }},
+  }};
+}}
+
+function applyTheme(theme) {{
+  document.documentElement.setAttribute("data-theme", theme);
+  const btn = document.getElementById("theme-toggle");
+  if (btn) btn.textContent = theme === "dark" ? "Light" : "Dark";
+  try {{ localStorage.setItem("sb-dag-theme", theme); }} catch (_e) {{}}
+}}
+
+function initTheme() {{
+  let saved = null;
+  try {{ saved = localStorage.getItem("sb-dag-theme"); }} catch (_e) {{}}
+  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  applyTheme(saved || (prefersDark ? "dark" : "light"));
+}}
 
 function statusBucket(status) {{
   const s = (status || "").toUpperCase();
@@ -735,8 +803,9 @@ function renderGraph() {{
     return;
   }}
 
+  const pal = getThemePalette();
   const defs = svgEl("defs");
-  for (const [id, color] of [["arrow-input", "#5B6B7A"], ["arrow-parent", "#8D9AA6"]]) {{
+  for (const [id, color] of [["arrow-input", pal.edgeInput], ["arrow-parent", pal.edgeParent]]) {{
     const marker = svgEl("marker", {{
       id,
       viewBox: "0 0 10 10",
@@ -774,7 +843,7 @@ function renderGraph() {{
     const path = svgEl("path", {{
       d: `M ${{x1}} ${{y1}} C ${{x1 + dx}} ${{y1}}, ${{x2 - dx}} ${{y2}}, ${{x2}} ${{y2}}`,
       fill: "none",
-      stroke: isParent ? "#8D9AA6" : "#5B6B7A",
+      stroke: isParent ? pal.edgeParent : pal.edgeInput,
       "stroke-width": isParent ? "1.5" : "1.8",
       "stroke-dasharray": isParent ? "5 4" : "none",
       "marker-end": isParent ? "url(#arrow-parent)" : "url(#arrow-input)",
@@ -792,8 +861,8 @@ function renderGraph() {{
         width: pillW,
         height: 16,
         rx: 4,
-        fill: "#F6F7F4",
-        stroke: "#D6DCE2",
+        fill: pal.pillBg,
+        stroke: pal.pillStroke,
         "stroke-width": "0.8",
       }}));
       const text = svgEl("text", {{
@@ -802,7 +871,7 @@ function renderGraph() {{
         "text-anchor": "middle",
         "font-family": "var(--font-mono)",
         "font-size": "10.5",
-        fill: "#435364",
+        fill: pal.pillText,
       }});
       text.textContent = lblText;
       g.appendChild(text);
@@ -815,7 +884,7 @@ function renderGraph() {{
     const p = layout.pos.get(node.id);
     if (!p) continue;
     const bucket = statusBucket(node.status);
-    const st = STATUS_STYLE[bucket];
+    const st = pal.status[bucket];
     const isSel = node.id === state.selectedId;
     const isCmp = node.id === state.compareId;
 
@@ -831,8 +900,8 @@ function renderGraph() {{
       width: NODE_W,
       height: NODE_H,
       rx: 8,
-      fill: isCmp ? "#FEF4E6" : st.fill,
-      stroke: isSel ? "#16202A" : (isCmp ? "#8A4B08" : st.stroke),
+      fill: isCmp ? pal.compareBg : st.fill,
+      stroke: isSel ? pal.select : (isCmp ? pal.compare : st.stroke),
       "stroke-width": isSel || isCmp || node.focus ? "2.5" : "1.4",
     }}));
 
@@ -848,7 +917,7 @@ function renderGraph() {{
       y: 26,
       "font-size": "13",
       "font-weight": "600",
-      fill: "#16202A",
+      fill: pal.ink,
     }});
     nameText.textContent = node.name.length > 23 ? node.name.slice(0, 22) + "..." : node.name;
     g.appendChild(nameText);
@@ -858,7 +927,7 @@ function renderGraph() {{
       y: 46,
       "font-family": "var(--font-mono)",
       "font-size": "11.5",
-      fill: "#435364",
+      fill: pal.muted,
     }});
     idText.textContent = `#${{node.id}}  ${{node.kind}}`;
     g.appendChild(idText);
@@ -1040,6 +1109,13 @@ document.getElementById("zoom-in").onclick = () => {{ state.scale = Math.min(2.4
 document.getElementById("zoom-out").onclick = () => {{ state.scale = Math.max(0.2, state.scale / 1.2); applyTransform(); }};
 document.getElementById("zoom-fit").onclick = fitView;
 document.getElementById("copy-mermaid").onclick = () => copyText(MERMAID_TEXT, "Copied Mermaid diagram");
+document.getElementById("theme-toggle").onclick = () => {{
+  const cur = document.documentElement.getAttribute("data-theme") || "light";
+  applyTheme(cur === "dark" ? "light" : "dark");
+  renderGraph();
+}};
+
+initTheme();
 
 document.getElementById("search").addEventListener("input", (ev) => {{
   state.query = ev.target.value;
