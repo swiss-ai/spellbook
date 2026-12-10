@@ -44,7 +44,7 @@ SB_ACCOUNT=csstaff SB_PARTITION=normal uv run sb submit examples/v2_vllm_eval_qu
 
 ## Automatic Checkpoint Evaluation (`sb watch`)
 
-`sb watch` replaces ad-hoc cron loops with a self-scheduling Slurm job (`sbatch --begin=now+<N>minute` in an `EXIT` trap). It watches a training Run's checkpoints by hash (or a raw directory), calls `on_checkpoint(ckpt_ref, step)` whenever a new step appears, and chains returned `Run`s (such as `bridge.export_hf` → `lm_eval.evaluate`) via Slurm `afterok` dependencies:
+`sb watch` replaces ad-hoc cron loops with a self-scheduling Slurm job (`sbatch --begin=now+<N>minute` in an `EXIT` trap). It watches a training Run's checkpoints by hash (or a raw directory), calls `on_checkpoint(ckpt_ref, step)` whenever a new step appears, and chains returned `Run`s (such as `hfconverter.export_hf` → `lm_eval.evaluate`) via Slurm `afterok` dependencies:
 
 ```bash
 # Start a watcher (checks every 30 min, serializes evals, stops once training completes)

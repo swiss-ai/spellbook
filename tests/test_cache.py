@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from spellbook import Resources, Run, Store
-from spellbook.adapters import bridge, lm_eval, megatron
+from spellbook.adapters import hfconverter, lm_eval, megatron
 from spellbook.cli import main as cli_main
 
 
@@ -107,7 +107,7 @@ def test_artifact_verification_invalidates_stale_completed_cache(tmp_path: Path)
     edf = tmp_path / "env.toml"
     edf.write_text('image = "/capstor/nemo.sqsh"\n')
 
-    exp = bridge.export_hf(
+    exp = hfconverter.export_hf(
         "export-check",
         source="/capstor/ckpt/iter_0001000",
         hf_reference="/capstor/hf/ref",

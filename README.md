@@ -10,7 +10,7 @@ Spellbook is split into three optional layers:
 |---|---|---|
 | **Layer 1 — Runner** | `spellbook.runner`, `sb run`, `sb alloc`, `sb srun` | Alps/Slurm execution primitive for both throwaway runs and multi-step `sbatch` jobs. No experiment-store clutter. |
 | **Layer 2 — Store** | `spellbook.store`, `sb submit`, `sb ls`, `sb show`, `sb diff`, `sb tree`, `sb watch` | Filesystem-first experiment store (`$SCRATCH/spellbook`), 3-level hashing (`semantic`, `exec`, `full`), hash-ref inputs (`<hash>@step`), `SourceOverlay` checkouts + `.patch` files, and self-scheduling `sbatch` checkpoint watchers. |
-| **Layer 3 — Adapters** | `spellbook.adapters` (`megatron`, `nemorl`, `vllm`, `lm_eval`, `bridge`) | Thin, optional helpers that compile each framework's native config into standard Layer 2 `Run`s linked by hash. |
+| **Layer 3 — Adapters** | `spellbook.adapters` (`megatron`, `nemorl`, `vllm`, `lm_eval`, `hfconverter`) | Thin, optional helpers that compile each framework's native config into standard Layer 2 `Run`s linked by hash. |
 
 ## Install
 
@@ -114,7 +114,7 @@ Pass any alias or `.toml` path to `Resources(env=...)` or `--env`:
 | Alias | EDF | Image | Default for |
 |---|---|---|---|
 | `megatron` (default) | [`containers/megatron/apertus2-megatron.toml`](containers/megatron/apertus2-megatron.toml) | `apertus-2-megatron:alps7-dev-2ad6438...` | `Resources()`, `megatron.train`, `sb run` |
-| `nemo-rl`, `nemorl` | [`containers/nemo-rl/nemo-rl-alps7.toml`](containers/nemo-rl/nemo-rl-alps7.toml) | `nemo-rl-cuda:alps7-dev-62e3c495...` | `nemorl.train`, `bridge.export_hf`, `bridge.import_hf` |
+| `nemo-rl`, `nemorl` | [`containers/nemo-rl/nemo-rl-alps7.toml`](containers/nemo-rl/nemo-rl-alps7.toml) | `nemo-rl-cuda:alps7-dev-62e3c495...` | `nemorl.train`, `hfconverter.export_hf`, `hfconverter.import_hf` |
 | `vllm` | [`containers/vllm/vllm-alps7.toml`](containers/vllm/vllm-alps7.toml) | `vllm-cuda:alps7-dev` (vLLM `0.31.0`, Torch `2.13`) | `vllm.serve`, `vllm.serve_pd`, `lm_eval.evaluate` |
 | `megachonk` | `/capstor/.../alps-pytorch2512-megachonk.toml` | Local PyTorch 25.12 + TE 2.17 sqsh | Optional |
 

@@ -301,7 +301,9 @@ def export_hf(
     """Build a tracked Megatron → HF export ``Run`` via ``swiss-ai/hfconverter``."""
     ref = hf_reference if hf_reference is not None else hf_model
     if ref is None:
-        raise ValueError("bridge.export_hf requires hf_reference=... (local HF reference dir).")
+        raise ValueError(
+            "hfconverter.export_hf requires hf_reference=... (local HF reference dir)."
+        )
     if reference_mode not in ("config-only", "weighted"):
         raise ValueError(
             f"Unsupported reference_mode {reference_mode!r}; expected 'config-only' or 'weighted'."
@@ -328,7 +330,7 @@ def export_hf(
     return _build_conversion_run(
         direction="export",
         name=name,
-        kind="bridge.export_hf",
+        kind="hfconverter.export_hf",
         positionals_shell='"$SB_INPUT_CHECKPOINT" "$SB_INPUT_REFERENCE" "$SB_RUN_DIR/outputs/hf"',
         extra_flags=extra_flags,
         extra_spec={
@@ -398,7 +400,7 @@ def import_hf(
     return _build_conversion_run(
         direction="import",
         name=name,
-        kind="bridge.import_hf",
+        kind="hfconverter.import_hf",
         positionals_shell='"$SB_INPUT_MODEL" "$SB_RUN_DIR/outputs/megatron"',
         extra_flags=["--hf-revision", hf_revision] if hf_revision else [],
         extra_spec={"hf_revision": hf_revision},

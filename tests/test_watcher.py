@@ -56,7 +56,7 @@ def test_watch_start_check_stop_and_reschedule_script(tmp_path: Path) -> None:
         "def on_checkpoint(ckpt_ref: str, step: int):\n"
         "    export = Run(\n"
         "        name=f'export-{step}',\n"
-        "        kind='bridge.export_hf',\n"
+        "        kind='hfconverter.export_hf',\n"
         "        spec={'step': step},\n"
         "        inputs={'checkpoint': ckpt_ref},\n"
         "        command=['python3', 'export.py'],\n"

@@ -21,14 +21,14 @@ from __future__ import annotations
 import os
 
 from spellbook import Resources, Run, Vetnode
-from spellbook.adapters import bridge, lm_eval
+from spellbook.adapters import hfconverter, lm_eval
 
 HF_REFERENCE = os.environ.get("HF_REFERENCE_MODEL", "Qwen/Qwen3-0.6B")
 
 
 def on_checkpoint(ckpt_ref: str, step: int) -> list[Run]:
     """Export each Megatron checkpoint via swiss-ai/hfconverter, then evaluate with vLLM + lm-eval."""
-    export = bridge.export_hf(
+    export = hfconverter.export_hf(
         f"export-step-{step}",
         source=ckpt_ref,
         hf_reference=HF_REFERENCE,

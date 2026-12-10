@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from spellbook import Debugpy, NsysProfile, Resources, Store, lineage_tree
-from spellbook.adapters import bridge, lm_eval, megatron, nemorl, vllm
+from spellbook.adapters import hfconverter, lm_eval, megatron, nemorl, vllm
 from spellbook.runner import HttpReady, RayShim, TorchDistShim
 
 
@@ -63,7 +63,7 @@ def test_end_to_end_hash_connected_lifecycle_across_all_adapters(tmp_path: Path)
     assert p_tp4.hashes.exec != p_base.hashes.exec
 
     # 2. Bridge HF export (via swiss-ai/hfconverter) linked to upstream Megatron checkpoint
-    export = bridge.export_hf(
+    export = hfconverter.export_hf(
         "export-5k",
         source=f"{p_base.run_id}@5000",
         hf_reference="/capstor/hf/apertus-8b-ref",
@@ -189,7 +189,7 @@ def test_adapter_validation_errors() -> None:
     with pytest.raises(ValueError, match="tp \\* pp"):
         vllm.serve("bad-pp", model="/m", tp=2, pp=2, resources=Resources(nodes=2, gpus_per_node=4))
     with pytest.raises(ValueError, match="pp \\* lcm"):
-        bridge.export_hf(
+        hfconverter.export_hf(
             "bad-ep",
             source="/ckpt",
             hf_reference="/hf",
@@ -285,7 +285,7 @@ def test_bridge_hfconverter_export_and_import_defaults(tmp_path: Path) -> None:
     store = Store(tmp_path / "store")
 
     # Default export_hf attaches swiss-ai/hfconverter@main overlay and nemo-rl EDF.
-    default_export = bridge.export_hf(
+    default_export = hfconverter.export_hf(
         "default-exp",
         source="/capstor/ckpt/iter_0001000",
         hf_reference="/capstor/hf/ref",
@@ -300,7 +300,7 @@ def test_bridge_hfconverter_export_and_import_defaults(tmp_path: Path) -> None:
     )
     assert len(default_export.overlays) == 1
     assert default_export.overlays[0].name == "hfconverter"
-    assert default_export.overlays[0].repo == bridge.SWISSAI_HFCONVERTER_REPO
+    assert default_export.overlays[0].repo == hfconverter.SWISSAI_HFCONVERTER_REPO
     assert default_export.overlays[0].ref == "main"
     assert default_export.spec["dtype"] == "bf16"
     assert default_export.steps is not None
@@ -313,7 +313,7 @@ def test_bridge_hfconverter_export_and_import_defaults(tmp_path: Path) -> None:
     )
 
     # import_hf supports both Hub model IDs (online, no :ro mount) and local dirs (offline, :ro).
-    hub_import = bridge.import_hf(
+    hub_import = hfconverter.import_hf(
         "import-glm",
         hf_model="zai-org/GLM-4.5",
         hf_revision="cbb2c7cfb52fa128a9660cb1a7a78e017899e115",
@@ -334,7 +334,7 @@ def test_bridge_hfconverter_export_and_import_defaults(tmp_path: Path) -> None:
     assert "HF_HUB_OFFLINE=0" in hub_script
     assert "--hf-revision cbb2c7cfb52fa128a9660cb1a7a78e017899e115" in hub_script
 
-    local_import = bridge.import_hf(
+    local_import = hfconverter.import_hf(
         "import-local",
         hf_model="/capstor/hf/local-model",
         hfconverter="/opt/hfconverter",
