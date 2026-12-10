@@ -10,11 +10,9 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import json
-import os
 import signal
 import subprocess
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -176,51 +174,3 @@ class Vetnode(Hook):
                 ctx.log(msg + " Continuing because fail_open=True.")
                 return
             raise RuntimeError(msg)
-
-
-@dataclasses.dataclass
-class SlackNotify(Hook):
-    """Post lifecycle updates to Slack using a webhook URL stored in an env var.
-
-    Stores only ``webhook_env`` (never the secret URL) so manifests and hashes
-    remain safe to share. Network errors are logged and never fail the job.
-    """
-
-    webhook_env: str = "SLACK_WEBHOOK_URL"
-    on_start: bool = False
-    timeout_sec: float = 5.0
-
-    def _post(self, text: str, ctx: Any) -> None:
-        url = os.environ.get(self.webhook_env)
-        if not url:
-            return
-        try:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps({"text": text}).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                resp.read()
-        except Exception as exc:  # noqa: BLE001
-            ctx.log(f"[SlackNotify] skipped notification: {exc}")
-
-    def pre_step(self, ctx: Any) -> None:
-        if self.on_start:
-            self._post(
-                f"Started `{ctx.job.name}` (slurm `{ctx.slurm_job_id}`)",
-                ctx,
-            )
-
-    def on_signal(self, signum: int, ctx: Any) -> None:
-        self._post(
-            f"Signal `{signum}` on `{ctx.job.name}` (slurm `{ctx.slurm_job_id}`)",
-            ctx,
-        )
-
-    def post_step(self, exit_code: int, ctx: Any) -> None:
-        label = "OK" if exit_code == 0 else f"FAILED (rc={exit_code})"
-        self._post(
-            f"{label}: `{ctx.job.name}` (slurm `{ctx.slurm_job_id}`) — dir: `{ctx.run_dir}`",
-            ctx,
-        )

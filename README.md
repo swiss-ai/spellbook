@@ -63,7 +63,7 @@ uv run sb run --alloc "$ALLOC" -- python check_nccl.py
 uv run sb alloc stop "$ALLOC"
 ```
 
-In Python, `Job`, `Step`, `Resources`, `Hook` (`ManifestTracker`, `AutoRequeue`, `Vetnode`, `SlackNotify`), `SourceOverlay`, and opt-in stdlib rank shims (`TorchDistShim`, `RayShim`) live in `spellbook.runner`, while tracked hash-connected `Run`s and `Store` live in `spellbook.store` (re-exported from top-level `spellbook`):
+In Python, `Job`, `Step`, `Resources`, `Hook` (`ManifestTracker`, `AutoRequeue`, `Vetnode`), `SourceOverlay`, and opt-in stdlib rank shims (`TorchDistShim`, `RayShim`) live in `spellbook.runner`, while tracked hash-connected `Run`s and `Store` live in `spellbook.store` (re-exported from top-level `spellbook`):
 
 - One `Step` covers container `srun` commands, inline `bash`/`python`, external scripts, and `host=True` batch-node bash or Python callables (`fn=my_fn`).
 - Simple single-step jobs with no hooks render a flat `launch.sh` (`exec srun ...` or `exec bash ...`); hooked or multi-step jobs run through `sb _batch` on the compute host node.

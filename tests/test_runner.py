@@ -17,7 +17,6 @@ from spellbook.runner import (
     ManifestTracker,
     RayShim,
     Resources,
-    SlackNotify,
     Step,
     TorchDistShim,
     build_cache_env,
@@ -174,7 +173,7 @@ def test_hooked_job_uses_batch_runner_and_emits_hook_sbatch_flags(tmp_path: Path
         name="prod-train",
         steps=[Step("train", command=["python", "train.py"])],
         resources=Resources(nodes=4, gpus_per_node=4, env=edf),
-        hooks=[ManifestTracker(), AutoRequeue(lead_sec=180), SlackNotify(webhook_env="MY_SLACK")],
+        hooks=[ManifestTracker(), AutoRequeue(lead_sec=180)],
     )
     assert job.needs_batch_runner()
     launch = job.render(run_dir=tmp_path / "prod")
@@ -183,10 +182,9 @@ def test_hooked_job_uses_batch_runner_and_emits_hook_sbatch_flags(tmp_path: Path
     assert "#SBATCH --requeue" in text
     assert "-m spellbook.cli _batch" in text
 
-    # Secret safety: SlackNotify must serialize only the env-var name.
     job_json = json.loads((tmp_path / "prod" / "job.json").read_text())
-    slack_entry = next(h for h in job_json["hooks"] if h["symbol"].endswith("SlackNotify"))
-    assert slack_entry["params"]["webhook_env"] == "MY_SLACK"
+    requeue_entry = next(h for h in job_json["hooks"] if h["symbol"].endswith("AutoRequeue"))
+    assert requeue_entry["params"]["lead_sec"] == 180
 
 
 def test_torch_dist_shim_executes_and_sets_rank_env(tmp_path: Path) -> None:

@@ -9,7 +9,7 @@ from spellbook.runner.edf import (
     prepare_edf,
     resolve_edf_input,
 )
-from spellbook.runner.hooks import AutoRequeue, Hook, ManifestTracker, SlackNotify, Vetnode
+from spellbook.runner.hooks import AutoRequeue, Hook, ManifestTracker, Vetnode
 from spellbook.runner.overlays import MaterializedOverlay, SourceOverlay, parse_overlay_spec
 from spellbook.runner.shims import RankShim, RayShim, TorchDistShim
 from spellbook.runner.slurm import (
@@ -38,7 +38,6 @@ __all__ = [
     "RayShim",
     "ReadyCheck",
     "Resources",
-    "SlackNotify",
     "SourceOverlay",
     "Step",
     "TcpReady",

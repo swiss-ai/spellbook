@@ -9,7 +9,7 @@ Dry-run from the repo root:
 
 from __future__ import annotations
 
-from spellbook import AutoRequeue, Resources, Run, SlackNotify, Step, Vetnode
+from spellbook import AutoRequeue, Resources, Run, Step, Vetnode
 from spellbook.adapters import bridge, lm_eval, megatron
 
 # Default Alps resources (account/partition default to Slurm or $SB_ACCOUNT / $SB_PARTITION).
@@ -34,7 +34,7 @@ base = megatron.train(
     "apertus-8b-base",
     BASE_CFG,
     resources=ALPS,
-    hooks=[Vetnode(), AutoRequeue(), SlackNotify()],
+    hooks=[Vetnode(), AutoRequeue()],
     strictness="exec",
 )
 
@@ -44,7 +44,7 @@ fp8 = megatron.train(
     {**BASE_CFG, "bf16": False, "fp8_format": "hybrid"},
     parent=base,
     resources=ALPS,
-    hooks=[Vetnode(), AutoRequeue(), SlackNotify()],
+    hooks=[Vetnode(), AutoRequeue()],
     strictness="exec",
 )
 
