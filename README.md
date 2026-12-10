@@ -78,6 +78,8 @@ uv run sb diff <hash_a> <hash_b>
 uv run sb tree [hash]
 ```
 
+Optional thin Layer 3 adapters live in `spellbook.adapters` (`megatron`, `nemorl`, `vllm`, `lm_eval`, `bridge`), compiling each framework's native options into standard `Run`s linked by hash.
+
 ### `csv` — export experiments to a CSV file
 
 ```bash

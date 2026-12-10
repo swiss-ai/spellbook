@@ -258,6 +258,7 @@ class Run:
     strictness: Strictness = "exec"
     track_status: bool = True
     mount_inputs_ro: bool = False
+    artifacts: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self) -> None:
         shorthand_present = any(
@@ -329,6 +330,7 @@ class Run:
             "strictness": overrides.pop("strictness", self.strictness),
             "track_status": overrides.pop("track_status", self.track_status),
             "mount_inputs_ro": overrides.pop("mount_inputs_ro", self.mount_inputs_ro),
+            "artifacts": overrides.pop("artifacts", dict(self.artifacts)),
         }
         kwargs.update(overrides)
         return Run(**kwargs)
@@ -456,6 +458,16 @@ class Run:
             except json.JSONDecodeError:
                 pass
 
+        resolved_artifacts: dict[str, str] = {
+            "outputs": str(outputs_dir),
+            "checkpoints": str(checkpoints_dir),
+        }
+        for art_name, art_rel in self.artifacts.items():
+            art_path = Path(art_rel)
+            if not art_path.is_absolute():
+                art_path = outputs_dir / art_path
+            resolved_artifacts[art_name] = str(art_path)
+
         manifest: dict[str, Any] = {
             "id": run_id,
             "name": self.name,
@@ -475,10 +487,7 @@ class Run:
             "exec_spec": canonicalize(self.exec_spec),
             "env": edf_fp,
             "overlays": [ov.to_dict() for ov in materialized_overlays],
-            "artifacts": {
-                "outputs": str(outputs_dir),
-                "checkpoints": str(checkpoints_dir),
-            },
+            "artifacts": resolved_artifacts,
             "run_dir": str(run_dir),
             "launch_script": str(launch_path),
             "created_at": _now_iso(),

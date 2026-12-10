@@ -1,0 +1,123 @@
+"""Thin Layer 3 adapter for Megatron-LM training on Alps."""
+
+from __future__ import annotations
+
+import dataclasses
+import shlex
+from typing import Any
+
+from spellbook.megatron.flags import to_args as megatron_to_args
+from spellbook.runner import Hook, Resources, SourceOverlay, Step, TorchDistShim
+from spellbook.store import Run, Strictness
+
+# Keys that affect execution/numerics path rather than model/algorithm semantics.
+_EXEC_KEYS = frozenset(
+    {
+        "tp",
+        "pp",
+        "ep",
+        "etp",
+        "cp",
+        "vpp",
+        "mbs",
+        "gbs",
+        "tensor_model_parallel_size",
+        "pipeline_model_parallel_size",
+        "expert_model_parallel_size",
+        "expert_tensor_parallel_size",
+        "context_parallel_size",
+        "num_layers_per_virtual_pipeline_stage",
+        "micro_batch_size",
+        "global_batch_size",
+        "pipeline_model_parallel_layout",
+        "sequence_parallel",
+        "bf16",
+        "fp16",
+        "fp8_format",
+        "fp8_recipe",
+        "fp8_amax_history_len",
+        "fp8_amax_compute_algo",
+        "recompute_granularity",
+        "recompute_method",
+        "recompute_num_layers",
+        "recompute_modules",
+        "use_distributed_optimizer",
+        "overlap_param_gather",
+        "overlap_grad_reduce",
+        "overlap_moe_expert_parallel_comm",
+        "delay_wgrad_compute",
+        "moe_token_dispatcher_type",
+        "moe_grouped_gemm",
+        "num_gpus",
+    }
+)
+
+
+def _split_spec_and_exec(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    spec: dict[str, Any] = {}
+    exec_spec: dict[str, Any] = {}
+    for k, v in config.items():
+        if k in _EXEC_KEYS:
+            exec_spec[k] = v
+        else:
+            spec[k] = v
+    return spec, exec_spec
+
+
+def train(
+    name: str,
+    config: dict[str, Any],
+    *,
+    resources: Resources | None = None,
+    entrypoint: str = "/opt/megatron-lm/pretrain_gpt.py",
+    init_from: str | Run | None = None,
+    data_path: str | None = None,
+    extra_args: list[str] | None = None,
+    env: dict[str, str] | None = None,
+    hooks: list[Hook] | None = None,
+    overlays: list[SourceOverlay] | None = None,
+    numa_bind: bool = True,
+    tmp_cache: bool = False,
+    strictness: Strictness = "exec",
+) -> Run:
+    """Compile a Megatron-LM config dict into a tracked, hash-connected Layer 2 ``Run``."""
+    cfg = dict(config)
+    if data_path is not None:
+        cfg["data_path"] = data_path
+
+    spec, exec_spec = _split_spec_and_exec(cfg)
+    cli_args = megatron_to_args(cfg)
+    if data_path is not None:
+        cli_args += ["--data-path", data_path]
+    if extra_args:
+        cli_args.extend(str(a) for a in extra_args)
+
+    inputs: dict[str, str | Run] = {}
+    load_snippet = ""
+    if init_from is not None:
+        inputs["model"] = init_from
+        load_snippet = ' --load "$SB_INPUT_MODEL"'
+
+    # Use inline rank script so $SB_RUN_DIR and $SB_INPUT_MODEL expand cleanly per run.
+    quoted_args = shlex.join(["python3", entrypoint, *cli_args])
+    bash_body = f'{quoted_args} --save "$SB_RUN_DIR/outputs/checkpoints"{load_snippet}\n'
+
+    res = dataclasses.replace(resources) if resources is not None else Resources()
+    step = Step(
+        name="train",
+        bash=bash_body,
+        rank_shim=TorchDistShim(numa_bind=numa_bind, tmp_cache=tmp_cache),
+    )
+    return Run(
+        name=name,
+        kind="megatron.train",
+        spec=spec,
+        exec_spec=exec_spec,
+        steps=[step],
+        resources=res,
+        env=dict(env or {}),
+        hooks=list(hooks or []),
+        overlays=list(overlays or []),
+        inputs=inputs,
+        strictness=strictness,
+    )

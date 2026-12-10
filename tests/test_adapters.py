@@ -1,0 +1,174 @@
+"""Unit tests for Layer 3 thin library adapters (Megatron, NeMo-RL, vLLM, lm-eval, Bridge)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from spellbook import Resources, Store, lineage_tree
+from spellbook.adapters import bridge, lm_eval, megatron, nemorl, vllm
+from spellbook.runner import HttpReady, RayShim, TorchDistShim
+
+
+def test_end_to_end_hash_connected_lifecycle_across_all_adapters(tmp_path: Path) -> None:
+    store = Store(tmp_path / "store")
+    edf = tmp_path / "megachonk.toml"
+    edf.write_text('image = "/capstor/megachonk.sqsh"\n')
+    res = Resources(nodes=2, gpus_per_node=4, env=edf)
+
+    # 1. Megatron pretrain -> auto-splits semantic vs exec_spec
+    base = megatron.train(
+        "apertus-8b",
+        {
+            "num_layers": 32,
+            "hidden_size": 4096,
+            "lr": 3e-4,
+            "moe_layer_freq": [0, 1, 1],
+            "tp": 2,
+            "pp": 2,
+            "ep": 2,
+            "bf16": True,
+        },
+        resources=res,
+        data_path="/capstor/data/finemath",
+    )
+    p_base = base.prepare(store)
+    assert p_base.manifest["spec"]["num_layers"] == 32
+    assert p_base.manifest["exec_spec"]["tp"] == 2
+    step_script = (p_base.run_dir / "steps" / "train.sh").read_text()
+    assert "--moe-layer-freq '[0,1,1]'" in step_script
+    assert "--tensor-model-parallel-size 2" in step_script
+    assert '--save "$SB_RUN_DIR/outputs/checkpoints"' in step_script
+    assert isinstance(p_base.job.steps[0].rank_shim, TorchDistShim)
+
+    # Re-sharding parallelism changes exec_hash while keeping semantic_hash identical.
+    re_sharded = megatron.train(
+        "apertus-8b-tp4",
+        {
+            "num_layers": 32,
+            "hidden_size": 4096,
+            "lr": 3e-4,
+            "moe_layer_freq": [0, 1, 1],
+            "tp": 4,
+            "pp": 1,
+            "ep": 2,
+            "bf16": True,
+        },
+        resources=res,
+        data_path="/capstor/data/finemath",
+    )
+    p_tp4 = re_sharded.prepare(store)
+    assert p_tp4.hashes.semantic == p_base.hashes.semantic
+    assert p_tp4.hashes.exec != p_base.hashes.exec
+
+    # 2. Bridge HF export linked to upstream Megatron checkpoint by hash@step
+    export = bridge.export_hf(
+        "export-5k",
+        source=f"{p_base.run_id}@5000",
+        hf_model="/capstor/hf/apertus-8b-ref",
+        tp=1,
+        pp=1,
+        ep=4,
+        resources=Resources(nodes=1, gpus_per_node=4, env=edf),
+    )
+    p_exp = export.prepare(store)
+    assert p_exp.manifest["input_refs"]["checkpoint"] == f"{p_base.run_id}@5000"
+    assert p_exp.manifest["inputs"]["checkpoint"].endswith("iter_0005000")
+    assert p_exp.manifest["artifacts"]["hf"] == str(p_exp.run_dir / "outputs" / "hf")
+
+    # 3. lm-eval linked to Bridge export by hash (resolves outputs/hf automatically!)
+    ev = lm_eval.evaluate(
+        "mmlu-eval",
+        tasks=["mmlu", "gsm8k"],
+        model=p_exp.run_id,
+        model_args={"tensor_parallel_size": 4},
+        eval_args={"batch_size": "auto", "write_out": True},
+        resources=Resources(nodes=1, gpus_per_node=4, env=edf),
+    )
+    p_ev = ev.prepare(store)
+    assert p_ev.manifest["input_refs"]["model"] == p_exp.run_id
+    assert p_ev.manifest["inputs"]["model"] == str(p_exp.run_dir / "outputs" / "hf")
+    ev_script = (p_ev.run_dir / "steps" / "eval.sh").read_text()
+    assert "--tasks mmlu,gsm8k" in ev_script
+    assert "pretrained=$SB_INPUT_MODEL" in ev_script
+
+    # 4. vLLM serving linked to Bridge export by hash (multi-node PP)
+    srv = vllm.serve(
+        "vllm-pp2",
+        model=p_exp.run_id,
+        tp=4,
+        pp=2,
+        port=8080,
+        resources=Resources(nodes=2, gpus_per_node=4, env=edf),
+    )
+    p_srv = srv.prepare(store)
+    assert p_srv.manifest["inputs"]["model"] == str(p_exp.run_dir / "outputs" / "hf")
+    srv_script = (p_srv.run_dir / "steps" / "vllm.sh").read_text()
+    assert "--pipeline-parallel-size 2" in srv_script
+    assert "--headless" in srv_script
+    assert isinstance(p_srv.job.steps[0].ready, HttpReady)
+
+    # 5. NeMo-RL GRPO linked to Bridge export by hash (uses RayShim + train+gen nodes)
+    rl = nemorl.train(
+        "grpo-math",
+        config={"grpo": {"num_prompts": 128}},
+        overrides=["grpo.val_period=5"],
+        init_from=p_exp.run_id,
+        train_nodes=8,
+        gen_nodes=4,
+        resources=Resources(gpus_per_node=4, env=edf),
+    )
+    p_rl = rl.prepare(store)
+    assert p_rl.job.resources.nodes == 12
+    assert isinstance(p_rl.job.steps[0].rank_shim, RayShim)
+    assert p_rl.manifest["input_refs"]["model"] == p_exp.run_id
+    assert p_rl.manifest["inputs"]["model"] == str(p_exp.run_dir / "outputs" / "hf")
+    assert (
+        f"{p_exp.run_dir / 'outputs' / 'hf'}:{p_exp.run_dir / 'outputs' / 'hf'}:ro"
+        in p_rl.job.resources.extra_mounts
+    )
+
+    # Verify the full connected lineage tree from pretrain -> bridge -> {lm_eval, vllm, nemorl}
+    tree = lineage_tree(store, ref=p_exp.run_id)
+    root = tree["roots"][0]
+    assert root["id"] == p_base.run_id
+    exp_node = root["children"][0]
+    assert exp_node["id"] == p_exp.run_id
+    downstream_ids = {child["id"] for child in exp_node["children"]}
+    assert downstream_ids == {p_ev.run_id, p_srv.run_id, p_rl.run_id}
+
+
+def test_vllm_serve_pd_builds_coordinated_three_step_group(tmp_path: Path) -> None:
+    store = Store(tmp_path / "store")
+    edf = tmp_path / "vllm.toml"
+    edf.write_text('image = "/capstor/vllm.sqsh"\n')
+
+    pd = vllm.serve_pd(
+        "apertus-pd",
+        model="/capstor/hf/apertus",
+        prefill_nodes=[0, 1],
+        decode_nodes=[2, 3],
+        prefill_cmd=["vllm", "serve", "--role", "prefill"],
+        decode_cmd=["vllm", "serve", "--role", "decode"],
+        router_cmd=["python3", "router.py"],
+        resources=Resources(env=edf),
+    )
+    prep = pd.prepare(store)
+    assert prep.job.resources.nodes == 4
+    by_name = {s.name: s for s in prep.job.steps}
+    assert by_name["prefill"].nodes == [0, 1]
+    assert by_name["decode"].nodes == [2, 3]
+    assert by_name["router"].nodes == [0]
+    assert by_name["router"].gpus_per_node == 0
+    assert by_name["router"].share_node is True
+    assert by_name["router"].wait_for == ["prefill", "decode"]
+
+
+def test_adapter_validation_errors() -> None:
+    with pytest.raises(ValueError, match="tp \\* pp"):
+        vllm.serve("bad-pp", model="/m", tp=2, pp=2, resources=Resources(nodes=2, gpus_per_node=4))
+    with pytest.raises(ValueError, match="tp \\* pp \\* ep"):
+        bridge.export_hf("bad-ep", source="/ckpt", hf_model="/hf", tp=2, pp=2, ep=4)
+    with pytest.raises(ValueError, match="at least one task"):
+        lm_eval.evaluate("bad-eval", tasks=[], model="/m")
