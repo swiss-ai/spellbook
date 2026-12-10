@@ -23,7 +23,7 @@ from spellbook.runner.slurm import (
     build_srun_command,
     run_ephemeral,
 )
-from spellbook.store.manifest import Run, Store
+from spellbook.store.manifest import Run, Store, rerun_run
 from spellbook.store.query import (
     diff_runs,
     format_diff,
@@ -262,7 +262,8 @@ def _load_runs_from_file(path: Path) -> list[Run]:
 
 def _cmd_submit(args: argparse.Namespace) -> int:
     store = Store(args.store) if args.store else Store()
-    runs = _load_runs_from_file(Path(args.file))
+    exp_path = Path(args.file).expanduser().resolve()
+    runs = _load_runs_from_file(exp_path)
     if args.only:
         runs = [r for r in runs if r.name == args.only]
         if not runs:
@@ -272,6 +273,8 @@ def _cmd_submit(args: argparse.Namespace) -> int:
     results: list[dict[str, Any]] = []
     cli_allowlist = _parse_allowlist(args.env_allowlist)
     for run in runs:
+        if run.source_file is None:
+            run.source_file = exp_path
         if cli_allowlist is not None:
             run.resources.env_allowlist = list(cli_allowlist)
         if args.pass_env:
@@ -298,6 +301,31 @@ def _cmd_submit(args: argparse.Namespace) -> int:
                 print(f"[dry-run] #{res['id']} {res['name']} -> {res['launch_script']}")
             else:
                 print(f"[submitted] #{res['id']} {res['name']} slurm={res['job_id']}")
+    return 0
+
+
+def _cmd_rerun(args: argparse.Namespace) -> int:
+    store = Store(args.store) if args.store else Store()
+    res = rerun_run(
+        store,
+        args.ref,
+        account=args.account,
+        partition=args.partition,
+        time=args.time,
+        qos=args.qos,
+        reservation=args.reservation,
+        after=args.after or None,
+        pass_env=list(args.pass_env),
+        env_allowlist=_parse_allowlist(args.env_allowlist),
+        inherit_env=bool(args.inherit_env),
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        _emit(res, as_json=True)
+    elif res.get("dry_run"):
+        print(f"[dry-run rerun] #{res['id']} {res['name']} -> {res['launch_script']}")
+    else:
+        print(f"[rerun] #{res['id']} {res['name']} slurm={res['job_id']}")
     return 0
 
 
@@ -541,6 +569,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_submit.add_argument("--json", action="store_true")
     p_submit.set_defaults(func=_cmd_submit)
+
+    # sb rerun
+    p_rerun = sub.add_parser(
+        "rerun",
+        help="Replay a historical run directly from its versioned IR (job.json + manifest.json).",
+    )
+    p_rerun.add_argument("ref", help="Run hash prefix to replay.")
+    p_rerun.add_argument("--store", default=None, help="Override store root directory.")
+    p_rerun.add_argument("--account", default=None, help="Override Slurm account on replay.")
+    p_rerun.add_argument("--partition", default=None, help="Override Slurm partition on replay.")
+    p_rerun.add_argument("--time", default=None, help="Override Slurm time limit on replay.")
+    p_rerun.add_argument("--qos", default=None, help="Override Slurm QoS on replay.")
+    p_rerun.add_argument(
+        "--reservation", default=None, help="Override Slurm reservation on replay."
+    )
+    p_rerun.add_argument(
+        "--after",
+        action="append",
+        default=[],
+        help="Add Slurm afterok dependency on a run hash or Slurm job ID (repeatable).",
+    )
+    p_rerun.add_argument("--env-allowlist", default=None)
+    p_rerun.add_argument("--pass-env", action="append", default=[])
+    p_rerun.add_argument("--inherit-env", action="store_true")
+    p_rerun.add_argument("--dry-run", action="store_true")
+    p_rerun.add_argument("--json", action="store_true")
+    p_rerun.set_defaults(func=_cmd_rerun)
 
     # sb ls
     p_ls = sub.add_parser("ls", help="List tracked runs in the experiment store.")

@@ -70,7 +70,7 @@ uv run sb submit examples/v2_nemorl_quickstart.py --only nemorl-smoke
 uv run sb submit examples/v2_vllm_eval_quickstart.py
 ```
 
-Inspect runs, lineage, and diffs:
+Inspect runs, lineage, diffs, and replay directly from the versioned IR:
 
 ```bash
 uv run sb ls
@@ -78,6 +78,7 @@ uv run sb show <hash>
 uv run sb show <hash>@latest
 uv run sb diff <hash_a> <hash_b>
 uv run sb tree [hash]
+uv run sb rerun <hash> --partition normal --time 02:00:00
 ```
 
 ### 3. Automatic checkpoint evaluation with self-scheduling `sbatch` (`sb watch`)
@@ -126,6 +127,7 @@ See [`containers/README.md`](containers/README.md) for EDF merging, cache hygien
 - **3-level hashing & lineage:** Every `Run` computes `semantic`, `exec`, and `full` hashes (`strictness="semantic" | "exec" | "full"`). Downstream runs link upstream outputs via `inputs={"model": "<hash>@5000"}` or `inputs={"model": upstream_run}`.
 - **Content-addressed `SourceOverlay`:** Mount local checkouts or remote `repo`+`ref` snapshots read-only with ordered `.patch` files (`fail-fast` on the login node before `sbatch`).
 - **Hash-keyed W&B resume:** Set `wandb_project=...` and `wandb_id="auto"` to derive deterministic `sb-<run_id>` with `WANDB_RESUME=allow` (or an explicit ID with `WANDB_RESUME=must`).
+- **Versioned durable IR & replay (`sb rerun <hash>`):** `manifest.json`, `job.json`, and watcher `state.json` stamp `schema_version`, `spellbook_version`, and git provenance, with read-side migrators (`v0 → v1 → ...`) and forward-version guards. Built-in hooks serialize by stable logical `kind` (`manifest_tracker`, `auto_requeue`, `vetnode`) instead of internal class paths, `sb submit` snapshots the originating `.py` script into `$SB_RUN_DIR/source/`, and `sb rerun <hash>` replays any historical run directly from its versioned IR (preserving the frozen `environment.toml` while allowing `--account`/`--partition`/`--time`/`--pass-env` overrides).
 - **Cache hygiene:** Persistent caches (`HF_HOME`, `TORCH_HOME`, `VLLM_CACHE_ROOT`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `WANDB_CACHE_DIR`) go to Ritom (or scratch fallback), never `$HOME`. JIT caches follow `jit_cache="ritom" | "tmp"`.
 
 ## Environment Isolation & Secrets

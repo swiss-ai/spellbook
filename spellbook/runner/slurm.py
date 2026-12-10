@@ -23,6 +23,12 @@ from spellbook.runner.edf import (
 from spellbook.runner.hooks import Hook
 from spellbook.runner.shims import RayShim
 from spellbook.runner.step import Step
+from spellbook.schema import (
+    JOB_SCHEMA_VERSION,
+    atomic_write_json,
+    migrate_job,
+    stamp_schema,
+)
 
 # Minimal safe host variables required by Slurm and Pyxis/Enroot on Alps.
 # Login-shell Python/CUDA/NCCL/editor/agent variables are deliberately excluded.
@@ -412,7 +418,7 @@ class Job:
         flags.extend(res.sbatch_args)
         return flags
 
-    def render(self, run_dir: Path | None = None) -> Path:
+    def render(self, run_dir: Path | None = None, *, reuse_existing_edf: bool = False) -> Path:
         """Materialize ``launch.sh``, optional merged EDF, step scripts, and ``job.json``."""
         target_dir = (run_dir or self.run_dir or default_scratch_tmp(f"job-{self.name}")).resolve()
         self.run_dir = target_dir
@@ -422,10 +428,13 @@ class Job:
         log_dir.mkdir(parents=True, exist_ok=True)
 
         edf_path: Path | None = None
-        if self.resources.env is not None:
+        existing_edf = target_dir / "environment.toml"
+        if reuse_existing_edf and existing_edf.is_file():
+            edf_path = existing_edf
+        elif self.resources.env is not None:
             edf_path = prepare_edf(
                 self.resources.env,
-                output_path=target_dir / "environment.toml",
+                output_path=existing_edf,
                 extra_mounts=self.resources.extra_mounts,
                 jit_cache=self.resources.jit_cache,
                 inject_cache_env=True,
@@ -440,12 +449,12 @@ class Job:
                 payload = ["python3", str(shim_path), "--", *payload]
             step_payloads[step.name] = payload
 
-        # Write job.json whenever we use sb _batch (or always as inspectable record).
+        # Write versioned job.json IR (always as inspectable, replayable record).
         job_spec_path = target_dir / "job.json"
         spec_data = self.to_dict()
         spec_data["resolved_edf"] = str(edf_path) if edf_path is not None else None
         spec_data["run_dir"] = str(target_dir)
-        job_spec_path.write_text(json.dumps(spec_data, indent=2, sort_keys=True) + "\n")
+        atomic_write_json(job_spec_path, stamp_schema(spec_data, version=JOB_SCHEMA_VERSION))
 
         # Build flat launch.sh
         lines: list[str] = ["#!/usr/bin/env bash"]
@@ -537,9 +546,10 @@ class Job:
         run_dir: Path | None = None,
         dry_run: bool = False,
         after_job_ids: list[str] | None = None,
+        reuse_existing_edf: bool = False,
     ) -> dict[str, Any]:
         """Render ``launch.sh`` and submit it via ``sbatch --parsable``."""
-        launch_path = self.render(run_dir=run_dir)
+        launch_path = self.render(run_dir=run_dir, reuse_existing_edf=reuse_existing_edf)
         sbatch_cmd = ["sbatch", "--parsable"]
         if not any(
             a == "--export" or a.startswith("--export=") for a in self.resources.sbatch_args
@@ -589,15 +599,16 @@ class Job:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Job:
+        migrated = migrate_job(data)
         return cls(
-            name=data["name"],
-            steps=[Step.from_dict(s) for s in data["steps"]],
-            resources=Resources.from_dict(data.get("resources", {})),
-            env=dict(data.get("env", {})),
-            hooks=[Hook.from_dict(h) for h in data.get("hooks", [])],
-            inputs=dict(data.get("inputs", {})),
-            run_dir=Path(data["run_dir"]) if data.get("run_dir") else None,
-            master_port=int(data.get("master_port", 29500)),
+            name=migrated["name"],
+            steps=[Step.from_dict(s) for s in migrated["steps"]],
+            resources=Resources.from_dict(migrated.get("resources", {})),
+            env=dict(migrated.get("env", {})),
+            hooks=[Hook.from_dict(h) for h in migrated.get("hooks", [])],
+            inputs=dict(migrated.get("inputs", {})),
+            run_dir=Path(migrated["run_dir"]) if migrated.get("run_dir") else None,
+            master_port=int(migrated.get("master_port", 29500)),
         )
 
 

@@ -1,7 +1,15 @@
 """Layer 2 opt-in experiment store, 3-level hashing, and lineage queries."""
 
 from spellbook.store.hashing import HashSet, Strictness, canonicalize, compute_hashes
-from spellbook.store.manifest import PreparedRun, ResolvedRef, Run, Store, default_store_root
+from spellbook.store.manifest import (
+    PreparedRun,
+    ResolvedRef,
+    Run,
+    Store,
+    default_store_root,
+    rerun_run,
+    snapshot_source_file,
+)
 from spellbook.store.query import (
     diff_runs,
     format_diff,
@@ -36,7 +44,9 @@ __all__ = [
     "lineage_tree",
     "list_runs",
     "render_watcher_script",
+    "rerun_run",
     "show_run",
+    "snapshot_source_file",
     "watch_check",
     "watch_list",
     "watch_start",

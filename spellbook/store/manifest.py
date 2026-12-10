@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,6 +19,13 @@ from spellbook.runner.overlays import MaterializedOverlay, SourceOverlay
 from spellbook.runner.shims import RankShim
 from spellbook.runner.slurm import Job, Resources
 from spellbook.runner.step import Step
+from spellbook.schema import (
+    MANIFEST_SCHEMA_VERSION,
+    atomic_write_json,
+    migrate_job,
+    migrate_manifest,
+    stamp_schema,
+)
 from spellbook.store.hashing import (
     HashSet,
     Strictness,
@@ -32,6 +42,57 @@ def _slugify(name: str) -> str:
 
 def _now_iso() -> str:
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _git_probe(directory: Path, args: list[str]) -> str | None:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(directory), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip()
+
+
+def snapshot_source_file(source_file: Path, dest_dir: Path) -> dict[str, Any]:
+    """Copy an originating experiment script into ``dest_dir`` and record provenance."""
+    resolved = source_file.expanduser().resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_path = dest_dir / resolved.name
+    shutil.copy2(resolved, snapshot_path)
+    digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+
+    meta: dict[str, Any] = {
+        "original_path": str(resolved),
+        "snapshot_path": str(snapshot_path),
+        "sha256": digest,
+    }
+    repo_root = _git_probe(resolved.parent, ["rev-parse", "--show-toplevel"])
+    if repo_root:
+        meta["git_repo"] = repo_root
+        try:
+            meta["git_relpath"] = str(resolved.relative_to(Path(repo_root).resolve()))
+        except ValueError:
+            pass
+        commit = _git_probe(resolved.parent, ["rev-parse", "HEAD"])
+        if commit:
+            meta["git_commit"] = commit
+        branch = _git_probe(resolved.parent, ["rev-parse", "--abbrev-ref", "HEAD"])
+        if branch:
+            meta["git_branch"] = branch
+        remote = _git_probe(resolved.parent, ["remote", "get-url", "origin"])
+        if remote:
+            meta["git_remote"] = remote
+        dirty = _git_probe(resolved.parent, ["status", "--porcelain"])
+        if dirty is not None:
+            meta["git_dirty"] = bool(dirty)
+    return meta
 
 
 def default_store_root() -> Path:
@@ -107,6 +168,13 @@ class Store:
     def run_dir_for(self, run_id: str, name: str) -> Path:
         return self.runs_dir / f"{run_id}-{_slugify(name)}"
 
+    def read_manifest(self, path: Path) -> dict[str, Any]:
+        """Read and migrate a single ``manifest.json`` file."""
+        raw = json.loads(path.read_text())
+        data = migrate_manifest(raw)
+        data.setdefault("run_dir", str(path.parent.resolve()))
+        return data
+
     def iter_manifests(self) -> list[dict[str, Any]]:
         """Scan ``runs/*/manifest.json`` sorted by ``created_at`` (rebuilds truth from disk)."""
         if not self.runs_dir.is_dir():
@@ -117,9 +185,7 @@ class Store:
             if not mpath.is_file():
                 continue
             try:
-                data = json.loads(mpath.read_text())
-                data.setdefault("run_dir", str(entry.resolve()))
-                manifests.append(data)
+                manifests.append(self.read_manifest(mpath))
             except json.JSONDecodeError:
                 continue
         manifests.sort(key=lambda m: str(m.get("created_at", "")))
@@ -129,20 +195,20 @@ class Store:
         self.ensure_dirs()
         run_dir.mkdir(parents=True, exist_ok=True)
         path = run_dir / "manifest.json"
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-        tmp.replace(path)
+        stamped = stamp_schema(manifest, version=MANIFEST_SCHEMA_VERSION)
+        atomic_write_json(path, stamped)
 
         # Append compact summary line to index.jsonl for fast inspection.
         index_entry = {
-            "id": manifest["id"],
-            "name": manifest["name"],
-            "kind": manifest.get("kind"),
-            "hashes": manifest.get("hashes", {}),
-            "parent": manifest.get("parent"),
-            "inputs": manifest.get("input_refs", {}),
+            "schema_version": stamped["schema_version"],
+            "id": stamped["id"],
+            "name": stamped["name"],
+            "kind": stamped.get("kind"),
+            "hashes": stamped.get("hashes", {}),
+            "parent": stamped.get("parent"),
+            "inputs": stamped.get("input_refs", {}),
             "run_dir": str(run_dir.resolve()),
-            "created_at": manifest.get("created_at"),
+            "created_at": stamped.get("created_at"),
         }
         with self.index_path.open("a") as fh:
             fh.write(json.dumps(index_entry, sort_keys=True) + "\n")
@@ -262,6 +328,7 @@ class Run:
     wandb_project: str | None = None
     wandb_id: str | None = None
     wandb_resume: str | None = None
+    source_file: str | Path | None = None
 
     def __post_init__(self) -> None:
         shorthand_present = any(
@@ -337,6 +404,7 @@ class Run:
             "wandb_project": overrides.pop("wandb_project", self.wandb_project),
             "wandb_id": overrides.pop("wandb_id", self.wandb_id),
             "wandb_resume": overrides.pop("wandb_resume", self.wandb_resume),
+            "source_file": overrides.pop("source_file", self.source_file),
         }
         kwargs.update(overrides)
         return Run(**kwargs)
@@ -475,15 +543,25 @@ class Run:
         )
         launch_path = job.render(run_dir=run_dir)
 
-        # 5. Write / preserve manifest.json.
+        # 5. Snapshot originating experiment file (if known) into $SB_RUN_DIR/source/.
+        source_meta: dict[str, Any] | None = None
+        if self.source_file is not None:
+            src_path = Path(self.source_file).expanduser()
+            if src_path.is_file():
+                source_meta = snapshot_source_file(src_path, run_dir / "source")
+
+        # 6. Write / preserve manifest.json (preserving unknown keys & prior job history).
+        existing_manifest: dict[str, Any] = {}
         existing_jobs: list[dict[str, Any]] = []
         existing_status = "PREPARED"
+        existing_created_at: str | None = None
         existing_manifest_path = run_dir / "manifest.json"
         if existing_manifest_path.is_file():
             try:
-                old = json.loads(existing_manifest_path.read_text())
-                existing_jobs = list(old.get("jobs", []))
-                existing_status = str(old.get("status", "PREPARED"))
+                existing_manifest = active_store.read_manifest(existing_manifest_path)
+                existing_jobs = list(existing_manifest.get("jobs", []))
+                existing_status = str(existing_manifest.get("status", "PREPARED"))
+                existing_created_at = existing_manifest.get("created_at")
             except json.JSONDecodeError:
                 pass
 
@@ -497,33 +575,39 @@ class Run:
                 art_path = outputs_dir / art_path
             resolved_artifacts[art_name] = str(art_path)
 
-        manifest: dict[str, Any] = {
-            "id": run_id,
-            "name": self.name,
-            "kind": self.kind,
-            "strictness": self.strictness,
-            "status": existing_status,
-            "hashes": hashes.to_dict(),
-            "hashes_full": {
-                "semantic": hashes.semantic_full,
-                "exec": hashes.exec_full,
-                "full": hashes.full_full,
-            },
-            "parent": parent_id,
-            "input_refs": input_refs,
-            "inputs": input_paths,
-            "spec": canonicalize(self.spec),
-            "exec_spec": canonicalize(self.exec_spec),
-            "env": edf_fp,
-            "overlays": [ov.to_dict() for ov in materialized_overlays],
-            "artifacts": resolved_artifacts,
-            "run_dir": str(run_dir),
-            "launch_script": str(launch_path),
-            "created_at": _now_iso(),
-            "jobs": existing_jobs,
-        }
+        manifest: dict[str, Any] = dict(existing_manifest)
+        manifest.update(
+            {
+                "id": run_id,
+                "name": self.name,
+                "kind": self.kind,
+                "strictness": self.strictness,
+                "status": existing_status,
+                "hashes": hashes.to_dict(),
+                "hashes_full": {
+                    "semantic": hashes.semantic_full,
+                    "exec": hashes.exec_full,
+                    "full": hashes.full_full,
+                },
+                "parent": parent_id,
+                "input_refs": input_refs,
+                "inputs": input_paths,
+                "spec": canonicalize(self.spec),
+                "exec_spec": canonicalize(self.exec_spec),
+                "env": edf_fp,
+                "overlays": [ov.to_dict() for ov in materialized_overlays],
+                "artifacts": resolved_artifacts,
+                "run_dir": str(run_dir),
+                "launch_script": str(launch_path),
+                "created_at": existing_created_at or _now_iso(),
+                "jobs": existing_jobs,
+            }
+        )
         if wandb_meta:
             manifest["wandb"] = wandb_meta
+        if source_meta is not None:
+            manifest["source"] = source_meta
+        manifest = stamp_schema(manifest, version=MANIFEST_SCHEMA_VERSION)
         manifest_path = active_store.write_manifest(run_dir, manifest)
 
         return PreparedRun(
@@ -595,3 +679,94 @@ class Run:
             active_store.write_manifest(prepared.run_dir, manifest)
 
         return result
+
+
+def rerun_run(
+    store: Store,
+    ref: str,
+    *,
+    account: str | None = None,
+    partition: str | None = None,
+    time: str | None = None,
+    qos: str | None = None,
+    reservation: str | None = None,
+    after: list[str] | None = None,
+    pass_env: list[str] | None = None,
+    env_allowlist: list[str] | None = None,
+    inherit_env: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Replay a historical run directly from its versioned IR (``job.json`` + ``manifest.json``).
+
+    Never imports the original Python experiment script or Layer 3 adapters.
+    Preserves the frozen ``environment.toml`` inside ``run_dir`` while allowing
+    safe operational Slurm overrides (account, partition, time, qos, reservation,
+    dependencies, and env allowlist/pass-through).
+    """
+    manifest = store.find_manifest(ref)
+    run_id = str(manifest["id"])
+    run_dir = Path(manifest["run_dir"])
+    job_spec_path = run_dir / "job.json"
+    if not job_spec_path.is_file():
+        raise FileNotFoundError(
+            f"Run #{run_id} ({run_dir}) has no job.json IR; cannot replay without it."
+        )
+
+    raw_job = migrate_job(json.loads(job_spec_path.read_text()))
+    job = Job.from_dict(raw_job)
+
+    if account is not None:
+        job.resources.account = account
+    if partition is not None:
+        job.resources.partition = partition
+    if time is not None:
+        job.resources.time = time
+    if qos is not None:
+        job.resources.qos = qos
+    if reservation is not None:
+        job.resources.reservation = reservation
+    if env_allowlist is not None:
+        job.resources.env_allowlist = list(env_allowlist)
+    if pass_env:
+        for key in pass_env:
+            if key not in job.resources.pass_env:
+                job.resources.pass_env.append(key)
+    if inherit_env:
+        job.resources.inherit_env = True
+
+    after_job_ids: list[str] = []
+    for dep in after or []:
+        if dep.isdigit():
+            after_job_ids.append(dep)
+        else:
+            resolved = store.resolve_ref(dep)
+            if resolved.latest_slurm_job_id:
+                after_job_ids.append(resolved.latest_slurm_job_id)
+
+    result = job.submit(
+        run_dir=run_dir,
+        dry_run=dry_run,
+        after_job_ids=after_job_ids or None,
+        reuse_existing_edf=True,
+    )
+    result["id"] = run_id
+    result["hashes"] = dict(manifest.get("hashes", {}))
+    result["replayed"] = True
+    result["source_schema_version"] = raw_job.get("schema_version")
+
+    if not dry_run and "job_id" in result:
+        updated = dict(manifest)
+        jobs = list(updated.get("jobs", []))
+        jobs.append(
+            {
+                "slurm_id": result["job_id"],
+                "status": "SUBMITTED",
+                "replayed": True,
+                "submitted_at": _now_iso(),
+            }
+        )
+        updated["jobs"] = jobs
+        updated["status"] = "SUBMITTED"
+        store.write_manifest(run_dir, updated)
+
+    return result

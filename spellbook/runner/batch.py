@@ -21,6 +21,7 @@ from typing import Any
 from spellbook.runner.edf import build_cache_env
 from spellbook.runner.slurm import Job, build_clean_host_env, build_srun_command
 from spellbook.runner.step import FileReady, HttpReady, ReadyCheck, Step, TcpReady, load_symbol
+from spellbook.schema import migrate_job
 
 
 def _resolve_allocated_nodes() -> list[str]:
@@ -404,7 +405,7 @@ class BatchContext:
 
 def run_batch(job_spec_path: Path) -> int:
     """Entrypoint executed on the compute batch host node by ``sb _batch``."""
-    data = json.loads(job_spec_path.read_text())
+    data = migrate_job(json.loads(job_spec_path.read_text()))
     job = Job.from_dict(data)
     edf_str = data.get("resolved_edf")
     edf_path = Path(edf_str) if edf_str else None

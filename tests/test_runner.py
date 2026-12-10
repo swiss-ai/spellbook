@@ -186,7 +186,7 @@ def test_hooked_job_uses_batch_runner_and_emits_hook_sbatch_flags(tmp_path: Path
     assert "-m spellbook.cli _batch" in text
 
     job_json = json.loads((tmp_path / "prod" / "job.json").read_text())
-    requeue_entry = next(h for h in job_json["hooks"] if h["symbol"].endswith("AutoRequeue"))
+    requeue_entry = next(h for h in job_json["hooks"] if h.get("kind") == "auto_requeue")
     assert requeue_entry["params"]["lead_sec"] == 180
 
 

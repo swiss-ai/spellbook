@@ -14,13 +14,16 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from spellbook.runner.step import encode_symbol, load_symbol
+from spellbook.schema import LEGACY_HOOK_SYMBOLS, MANIFEST_SCHEMA_VERSION, atomic_write_json
 
 
 class Hook:
     """Base class for host-side job lifecycle hooks."""
+
+    hook_kind: ClassVar[str | None] = None
 
     def sbatch_flags(self, job: Any) -> list[str]:
         return []
@@ -42,6 +45,11 @@ class Hook:
             params = dataclasses.asdict(self)
         else:
             params = {k: v for k, v in vars(self).items() if not k.startswith("_")}
+        if self.hook_kind is not None:
+            return {
+                "kind": self.hook_kind,
+                "params": params,
+            }
         return {
             "symbol": encode_symbol(type(self)),
             "params": params,
@@ -49,10 +57,22 @@ class Hook:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Hook:
-        hook_cls = load_symbol(data["symbol"])
+        params = dict(data.get("params", {}))
+        kind = data.get("kind")
+        if kind is not None:
+            hook_cls = BUILTIN_HOOKS.get(str(kind))
+            if hook_cls is None:
+                raise ValueError(f"Unknown built-in hook kind: {kind!r}")
+            return hook_cls(**params)
+        symbol = data.get("symbol")
+        if not isinstance(symbol, str):
+            raise TypeError(f"Hook spec must contain 'kind' or string 'symbol': {data!r}")
+        legacy_kind = LEGACY_HOOK_SYMBOLS.get(symbol)
+        if legacy_kind is not None:
+            return BUILTIN_HOOKS[legacy_kind](**params)
+        hook_cls = load_symbol(symbol)
         if not isinstance(hook_cls, type) or not issubclass(hook_cls, Hook):
-            raise TypeError(f"Resolved symbol {data['symbol']!r} is not a Hook subclass.")
-        params = data.get("params", {})
+            raise TypeError(f"Resolved symbol {symbol!r} is not a Hook subclass.")
         return hook_cls(**params)
 
 
@@ -60,23 +80,18 @@ def _now_iso() -> str:
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-    tmp.replace(path)
-
-
 @dataclasses.dataclass
 class ManifestTracker(Hook):
     """Update ``manifest.json`` status and job timing on the batch host node."""
+
+    hook_kind: ClassVar[str | None] = "manifest_tracker"
 
     manifest_name: str = "manifest.json"
     _started_monotonic: float = dataclasses.field(default=0.0, init=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "symbol": encode_symbol(type(self)),
+            "kind": "manifest_tracker",
             "params": {"manifest_name": self.manifest_name},
         }
 
@@ -88,6 +103,7 @@ class ManifestTracker(Hook):
                 data = json.loads(manifest_path.read_text())
             except json.JSONDecodeError:
                 data = {}
+        data.setdefault("schema_version", MANIFEST_SCHEMA_VERSION)
         jobs: list[dict[str, Any]] = list(data.get("jobs", []))
         slurm_id = ctx.slurm_job_id
         entry = next((j for j in jobs if j.get("slurm_id") == slurm_id), None)
@@ -103,7 +119,7 @@ class ManifestTracker(Hook):
             artifacts = dict(data.get("artifacts", {}))
             artifacts.update(ctx.artifacts)
             data["artifacts"] = artifacts
-        _atomic_write_json(manifest_path, data)
+        atomic_write_json(manifest_path, data)
 
     def pre_step(self, ctx: Any) -> None:
         self._started_monotonic = time.monotonic()
@@ -130,6 +146,8 @@ class ManifestTracker(Hook):
 class AutoRequeue(Hook):
     """Trap Slurm preemption/wall-time warning signal and requeue cleanly."""
 
+    hook_kind: ClassVar[str | None] = "auto_requeue"
+
     lead_sec: int = 120
     grace_sec: int = 90
     signal_name: str = "USR1"
@@ -154,6 +172,8 @@ class AutoRequeue(Hook):
 class Vetnode(Hook):
     """Run a 1-task-per-node health check before launching the workload steps."""
 
+    hook_kind: ClassVar[str | None] = "vetnode"
+
     command: list[str] = dataclasses.field(default_factory=lambda: ["nvidia-smi", "-L"])
     timeout_sec: float = 120.0
     fail_open: bool = False
@@ -174,3 +194,10 @@ class Vetnode(Hook):
                 ctx.log(msg + " Continuing because fail_open=True.")
                 return
             raise RuntimeError(msg)
+
+
+BUILTIN_HOOKS: dict[str, type[Hook]] = {
+    "manifest_tracker": ManifestTracker,
+    "auto_requeue": AutoRequeue,
+    "vetnode": Vetnode,
+}

@@ -18,6 +18,15 @@ from spellbook.runner import (
     TorchDistShim,
     Vetnode,
 )
+from spellbook.schema import (
+    JOB_SCHEMA_VERSION,
+    MANIFEST_SCHEMA_VERSION,
+    WATCHER_SCHEMA_VERSION,
+    SchemaVersionError,
+    migrate_job,
+    migrate_manifest,
+    migrate_watcher_state,
+)
 from spellbook.store import (
     HashSet,
     PreparedRun,
@@ -28,10 +37,14 @@ from spellbook.store import (
     diff_runs,
     lineage_tree,
     list_runs,
+    rerun_run,
     show_run,
 )
 
 __all__ = [
+    "JOB_SCHEMA_VERSION",
+    "MANIFEST_SCHEMA_VERSION",
+    "WATCHER_SCHEMA_VERSION",
     "AutoRequeue",
     "BatchContext",
     "Debugpy",
@@ -47,6 +60,7 @@ __all__ = [
     "ResolvedRef",
     "Resources",
     "Run",
+    "SchemaVersionError",
     "SourceOverlay",
     "Step",
     "Store",
@@ -57,5 +71,9 @@ __all__ = [
     "diff_runs",
     "lineage_tree",
     "list_runs",
+    "migrate_job",
+    "migrate_manifest",
+    "migrate_watcher_state",
+    "rerun_run",
     "show_run",
 ]

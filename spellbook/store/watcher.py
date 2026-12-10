@@ -27,6 +27,12 @@ from spellbook.runner.slurm import (
     Resources,
     build_sbatch_export_arg,
 )
+from spellbook.schema import (
+    WATCHER_SCHEMA_VERSION,
+    atomic_write_json,
+    migrate_watcher_state,
+    stamp_schema,
+)
 from spellbook.store.manifest import Run, Store, _now_iso, _slugify
 
 _STEP_DIR_RE = re.compile(r"^(?:iter|step)_0*(\d+)$")
@@ -365,19 +371,22 @@ def render_watcher_script(
     script_path.write_text("\n".join(lines))
     script_path.chmod(0o755)
 
-    meta = {
-        "watcher_id": wid,
-        "factory": str(factory_file),
-        "target": target,
-        "run_id": run_id,
-        "checkpoint_dir": str(ckpt_dir),
-        "interval_minutes": interval_minutes,
-        "singleton": singleton,
-        "stop_on_done": stop_on_done,
-        "script_path": str(script_path),
-        "updated_at": _now_iso(),
-    }
-    (wdir / "state.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    meta = stamp_schema(
+        {
+            "watcher_id": wid,
+            "factory": str(factory_file),
+            "target": target,
+            "run_id": run_id,
+            "checkpoint_dir": str(ckpt_dir),
+            "interval_minutes": interval_minutes,
+            "singleton": singleton,
+            "stop_on_done": stop_on_done,
+            "script_path": str(script_path),
+            "updated_at": _now_iso(),
+        },
+        version=WATCHER_SCHEMA_VERSION,
+    )
+    atomic_write_json(wdir / "state.json", meta)
     return wid, script_path, stop_file
 
 
@@ -444,11 +453,11 @@ def watch_start(
         raise ValueError(f"Unexpected sbatch output: {submit.stdout!r}")
 
     state_path = script_path.parent / "state.json"
-    meta = json.loads(state_path.read_text())
+    meta = migrate_watcher_state(json.loads(state_path.read_text()))
     meta["slurm_id"] = job_id
     meta["status"] = "RUNNING"
     meta["updated_at"] = _now_iso()
-    state_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    atomic_write_json(state_path, stamp_schema(meta, version=WATCHER_SCHEMA_VERSION))
     return {
         "dry_run": False,
         "watcher_id": wid,
@@ -479,10 +488,10 @@ def watch_stop(
     subprocess.run(cmd, capture_output=True, text=True, check=False)
     state_path = wdir / "state.json"
     if state_path.is_file():
-        meta = json.loads(state_path.read_text())
+        meta = migrate_watcher_state(json.loads(state_path.read_text()))
         meta["status"] = "STOPPED"
         meta["updated_at"] = _now_iso()
-        state_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+        atomic_write_json(state_path, stamp_schema(meta, version=WATCHER_SCHEMA_VERSION))
     return {"dry_run": False, "watcher_id": wid, "stopped": True}
 
 
@@ -497,7 +506,7 @@ def watch_list(store: Store | None = None) -> list[dict[str, Any]]:
         state_path = entry / "state.json"
         if not state_path.is_file():
             continue
-        meta = json.loads(state_path.read_text())
+        meta = migrate_watcher_state(json.loads(state_path.read_text()))
         submitted = sorted(_read_submitted_steps(entry / "submitted_steps.txt"))
         meta["submitted_steps"] = submitted
         meta["stop_requested"] = (entry / "stop").is_file()
