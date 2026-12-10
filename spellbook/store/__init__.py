@@ -1,5 +1,6 @@
 """Layer 2 opt-in experiment store, 3-level hashing, and lineage queries."""
 
+from spellbook.store.dag import build_dag, format_html, format_mermaid
 from spellbook.store.hashing import HashSet, Strictness, canonicalize, compute_hashes
 from spellbook.store.manifest import (
     PreparedRun,
@@ -34,12 +35,15 @@ __all__ = [
     "Run",
     "Store",
     "Strictness",
+    "build_dag",
     "canonicalize",
     "compute_hashes",
     "default_store_root",
     "detect_latest_step",
     "diff_runs",
     "format_diff",
+    "format_html",
+    "format_mermaid",
     "format_tree",
     "lineage_tree",
     "list_runs",

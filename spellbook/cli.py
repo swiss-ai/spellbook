@@ -23,6 +23,7 @@ from spellbook.runner.slurm import (
     build_srun_command,
     run_ephemeral,
 )
+from spellbook.store.dag import build_dag, format_html, format_mermaid
 from spellbook.store.manifest import Run, Store, rerun_run
 from spellbook.store.query import (
     diff_runs,
@@ -375,6 +376,26 @@ def _cmd_tree(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_dag(args: argparse.Namespace) -> int:
+    store = Store(args.store) if args.store else Store()
+    dag = build_dag(store, ref=args.ref)
+    if args.json or args.format == "json":
+        rendered = json.dumps(dag, indent=2, sort_keys=True)
+    elif args.format == "html":
+        rendered = format_html(dag)
+    else:
+        rendered = format_mermaid(dag)
+
+    if args.out:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + ("\n" if not rendered.endswith("\n") else ""))
+        print(str(out_path))
+    else:
+        print(rendered)
+    return 0
+
+
 def _cmd_watch_start(args: argparse.Namespace) -> int:
     store = Store(args.store) if args.store else Store()
     res = watch_start(
@@ -628,6 +649,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_tree.add_argument("--store", default=None)
     p_tree.add_argument("--json", action="store_true")
     p_tree.set_defaults(func=_cmd_tree)
+
+    # sb dag
+    p_dag = sub.add_parser(
+        "dag",
+        help="Visualize the experiment lineage DAG as Mermaid, interactive HTML, or JSON.",
+    )
+    p_dag.add_argument("ref", nargs="?", default=None, help="Optional run hash to focus on.")
+    p_dag.add_argument(
+        "--format",
+        choices=("mermaid", "html", "json"),
+        default="mermaid",
+        help="Output format (default: mermaid).",
+    )
+    p_dag.add_argument(
+        "-o",
+        "--out",
+        default=None,
+        help="Write rendered output to this file instead of stdout.",
+    )
+    p_dag.add_argument("--store", default=None)
+    p_dag.add_argument("--json", action="store_true")
+    p_dag.set_defaults(func=_cmd_dag)
 
     # sb watch
     p_watch = sub.add_parser(

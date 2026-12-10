@@ -78,6 +78,8 @@ uv run sb show <hash>
 uv run sb show <hash>@latest
 uv run sb diff <hash_a> <hash_b>
 uv run sb tree [hash]
+uv run sb dag [hash]                                   # Mermaid flowchart LR
+uv run sb dag [hash] --format html --out dag.html      # Interactive offline HTML viewer
 uv run sb rerun <hash> --partition normal --time 02:00:00
 ```
 
@@ -124,7 +126,7 @@ See [`containers/README.md`](containers/README.md) for EDF merging, cache hygien
 - **Opt-in stdlib rank shims:**
   - `TorchDistShim`: pure Slurm one-task-per-GPU (no `torchrun`), `numactl --cpunodebind/--membind`, per-rank `/tmp` JIT caches, plus opt-in `NsysProfile` and `Debugpy`.
   - `RayShim`: single-`srun` Alps GH200 Ray cluster, `nvidia-smi topo -m` GPU→CPU NUMA affinity map (`NRL_GPU_CPU_AFFINITY_FILE`), `numactl --membind=0-3`, clean `SLURM_*`/`PMIX*` env stripping, and clean Ray teardown.
-- **3-level hashing & lineage:** Every `Run` computes `semantic`, `exec`, and `full` hashes (`strictness="semantic" | "exec" | "full"`). Downstream runs link upstream outputs via `inputs={"model": "<hash>@5000"}` or `inputs={"model": upstream_run}`.
+- **3-level hashing, lineage & DAG visualization (`sb dag`):** Every `Run` computes `semantic`, `exec`, and `full` hashes (`strictness="semantic" | "exec" | "full"`). Downstream runs link upstream outputs via `inputs={"model": "<hash>@5000"}` or `inputs={"model": upstream_run}`. Visualize converging multi-input DAGs as Mermaid (`sb dag`) or a self-contained interactive HTML viewer (`sb dag --format html --out dag.html`) with pan/zoom, search/status filtering, node inspector, and two-node semantic/exec/env diff.
 - **Content-addressed `SourceOverlay`:** Mount local checkouts or remote `repo`+`ref` snapshots read-only with ordered `.patch` files (`fail-fast` on the login node before `sbatch`).
 - **Hash-keyed W&B resume:** Set `wandb_project=...` and `wandb_id="auto"` to derive deterministic `sb-<run_id>` with `WANDB_RESUME=allow` (or an explicit ID with `WANDB_RESUME=must`).
 - **Versioned durable IR & replay (`sb rerun <hash>`):** `manifest.json`, `job.json`, and watcher `state.json` stamp `schema_version`, `spellbook_version`, and git provenance, with read-side migrators (`v0 → v1 → ...`) and forward-version guards. Built-in hooks serialize by stable logical `kind` (`manifest_tracker`, `auto_requeue`, `vetnode`) instead of internal class paths, `sb submit` snapshots the originating `.py` script into `$SB_RUN_DIR/source/`, and `sb rerun <hash>` replays any historical run directly from its versioned IR (preserving the frozen `environment.toml` while allowing `--account`/`--partition`/`--time`/`--pass-env` overrides).
