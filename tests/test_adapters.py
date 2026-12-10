@@ -228,3 +228,37 @@ def test_megatron_adapter_nsys_and_debugpy_preserve_semantic_hash(tmp_path: Path
     wb_script = (with_wandb.run_dir / "steps" / "train.sh").read_text()
     assert "--wandb-project apertus-smoke" in wb_script
     assert "--wandb-exp-name tiny" in wb_script
+
+
+def test_vllm_and_lm_eval_defaults_and_endpoint_mode(tmp_path: Path) -> None:
+    store = Store(tmp_path / "store")
+
+    srv_default = vllm.serve("srv-default", model="Qwen/Qwen3-0.6B", tp=1)
+    p_srv = srv_default.prepare(store)
+    assert p_srv.manifest["env"]["path"].endswith("containers/vllm/vllm-alps7.toml")
+
+    ev_endpoint = lm_eval.evaluate(
+        "gsm8k-api",
+        tasks=["gsm8k"],
+        model="Qwen/Qwen3-0.6B",
+        endpoint="http://127.0.0.1:8000/v1/completions",
+    )
+    p_ev = ev_endpoint.prepare(store)
+    assert p_ev.manifest["env"]["path"].endswith("containers/vllm/vllm-alps7.toml")
+    assert p_ev.manifest["spec"]["model_type"] == "local-completions"
+    script = (p_ev.run_dir / "steps" / "eval.sh").read_text()
+    assert (
+        "pip install --no-build-isolation --break-system-packages "
+        "'lm-eval[api] @ git+https://github.com/swiss-ai/lm-evaluation-harness.git@main'"
+    ) in script
+    assert "model=$SB_INPUT_MODEL" in script
+    assert "pretrained=" not in script
+    assert "base_url=http://127.0.0.1:8000/v1/completions" in script
+
+    ev_no_install = lm_eval.evaluate(
+        "gsm8k-preinstalled",
+        tasks=["gsm8k"],
+        model="Qwen/Qwen3-0.6B",
+        install=None,
+    ).prepare(store)
+    assert "pip install" not in (ev_no_install.run_dir / "steps" / "eval.sh").read_text()

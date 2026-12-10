@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import dataclasses
 import shlex
+from pathlib import Path
 from typing import Any
 
 from evals.flags import model_args as format_model_args
 from evals.flags import to_args as lm_eval_to_args
 from spellbook.runner import Hook, Resources, SourceOverlay, Step
 from spellbook.store import Run, Strictness
+
+SWISSAI_LM_EVAL = "lm-eval[api] @ git+https://github.com/swiss-ai/lm-evaluation-harness.git@main"
 
 
 def evaluate(
@@ -21,6 +24,8 @@ def evaluate(
     model_type: str = "vllm",
     model_args: dict[str, Any] | None = None,
     eval_args: dict[str, Any] | None = None,
+    install: str | Path | list[str] | None = SWISSAI_LM_EVAL,
+    parent: str | Run | None = None,
     resources: Resources | None = None,
     env: dict[str, str] | None = None,
     hooks: list[Hook] | None = None,
@@ -35,19 +40,25 @@ def evaluate(
 
     inputs: dict[str, str | Run] = {}
     margs = dict(model_args or {})
-    if model is not None:
-        inputs["model"] = model
-        margs.setdefault("pretrained", "$SB_INPUT_MODEL")
     if endpoint is not None:
         margs.setdefault("base_url", endpoint)
         if model_type == "vllm":
             model_type = "local-completions"
+        if model is not None:
+            inputs["model"] = model
+            margs.setdefault("model", "$SB_INPUT_MODEL")
+    elif model is not None:
+        inputs["model"] = model
+        margs.setdefault("pretrained", "$SB_INPUT_MODEL")
 
     margs_str = format_model_args(margs)
     extra_eval_tokens = lm_eval_to_args(dict(eval_args or {}))
 
     base_cmd = [
+        "python3",
+        "-m",
         "lm_eval",
+        "run",
         "--model",
         model_type,
         "--tasks",
@@ -55,8 +66,30 @@ def evaluate(
         *extra_eval_tokens,
     ]
     quoted_base = shlex.join(base_cmd)
+    install_block = ""
+    if install is not None:
+        if isinstance(install, list):
+            install_tokens = [str(tok) for tok in install]
+        elif isinstance(install, Path):
+            install_tokens = [str(install)]
+        elif install.lstrip().startswith("-"):
+            install_tokens = shlex.split(install)
+        else:
+            install_tokens = [install]
+        install_cmd = shlex.join(
+            [
+                "pip",
+                "install",
+                "--no-build-isolation",
+                "--break-system-packages",
+                *install_tokens,
+            ]
+        )
+        install_block = f"{install_cmd}\n"
+
     # Keep $SB_INPUT_MODEL and $SB_RUN_DIR expandable inside the step shell script.
     bash_body = (
+        f"{install_block}"
         'mkdir -p "$SB_RUN_DIR/outputs/eval_results"\n'
         f'exec {quoted_base} --model_args "{margs_str}" '
         '--output_path "$SB_RUN_DIR/outputs/eval_results"\n'
@@ -69,6 +102,7 @@ def evaluate(
             nodes=1,
             gpus_per_node=0 if endpoint is not None and model is None else 4,
             ranks_per_node=1,
+            env="vllm",
         )
     )
     step = Step(name="eval", bash=bash_body, ranks_per_node=1)
@@ -88,6 +122,7 @@ def evaluate(
         env=dict(env or {}),
         hooks=list(hooks or []),
         overlays=list(overlays or []),
+        parent=parent,
         inputs=inputs,
         strictness=strictness,
         artifacts={"eval_results": "eval_results"},

@@ -18,6 +18,10 @@ DEFAULT_NEMORL_EDF = str(
     Path(__file__).resolve().parents[2] / "containers" / "nemo-rl" / "nemo-rl-alps7.toml"
 )
 
+DEFAULT_VLLM_EDF = str(
+    Path(__file__).resolve().parents[2] / "containers" / "vllm" / "vllm-alps7.toml"
+)
+
 DEFAULT_MEGACHONK_EDF = (
     "/capstor/store/cscs/swissai/infra01/users/gfu/img/alps-pytorch2512-megachonk.toml"
 )
@@ -27,6 +31,7 @@ EDF_ALIASES: dict[str, str] = {
     "apertus2-megatron": DEFAULT_EDF,
     "nemo-rl": DEFAULT_NEMORL_EDF,
     "nemorl": DEFAULT_NEMORL_EDF,
+    "vllm": DEFAULT_VLLM_EDF,
     "megachonk": DEFAULT_MEGACHONK_EDF,
 }
 
@@ -89,7 +94,7 @@ def build_cache_env(
     jit_cache: JitCacheMode = "ritom",
     *,
     cache_root: str | None = None,
-    job_tag: str = "${SLURM_JOB_ID:-local}",
+    job_tag: str = "${SLURM_JOB_ID}",
 ) -> dict[str, str]:
     """Build Alps-safe cache env vars keeping all caches off ``$HOME``.
 

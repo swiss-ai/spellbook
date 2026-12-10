@@ -1,0 +1,27 @@
+# Consolidated Alps GH200 vLLM EDF (alps-extended-images/Alps-Images/apps/vllm).
+# Includes vLLM v0.31.0 (Torch 2.13), UCCL-EP, Run:ai Model Streamer, and Mooncake CXI.
+image = "jfrog.svc.cscs.ch/docker-group-csstaff/alps-images/vllm-cuda:alps7-dev"
+
+mounts = [
+    "/capstor/",
+    "/iopsstor/",
+    "/ritom/",
+    "${HOME}:${HOME}",
+]
+
+workdir = "/tmp"
+writable = true
+
+[env]
+PATH = "/usr/local/lib/python3.12/dist-packages/torch_tensorrt/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/mpi/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/ucx/bin:/opt/amazon/efa/bin:/opt/tensorrt/bin"
+PYTHONNOUSERSITE = "1"
+PMIX_MCA_psec = "native"
+NCCL_PXN_DISABLE = "1"
+NCCL_CROSS_NIC = "0"
+UCCL_EP_TRANSPORT = "cxi"
+UCCL_P2P_TRANSPORT = "cxi"
+UCCL_CXI_THREADING = "safe"
+
+[annotations]
+com.hooks.cxi.enabled = "false"
+com.hooks.netstack.source = "host"

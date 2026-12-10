@@ -65,7 +65,8 @@ def test_prepare_edf_preserves_base_annotations_and_merges_mounts(tmp_path: Path
     assert parsed["annotations"]["com"]["hooks"]["netstack"]["source"] == "artifact"
     # Base env preserved; cache env merged without touching $HOME.
     assert parsed["env"]["CUSTOM_KEEP"] == "yes"
-    assert parsed["env"]["TRITON_CACHE_DIR"].startswith("/tmp/sb-jit-")
+    assert parsed["env"]["TRITON_CACHE_DIR"] == "/tmp/sb-jit-${SLURM_JOB_ID}/triton"
+    assert ":-" not in parsed["env"]["TRITON_CACHE_DIR"]
 
 
 def test_prepare_edf_returns_base_unchanged_when_no_edits(tmp_path: Path) -> None:

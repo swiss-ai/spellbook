@@ -23,13 +23,18 @@ def serve(
     master_port: int = 13345,
     vllm_args: dict[str, Any] | None = None,
     resources: Resources | None = None,
+    parent: str | Run | None = None,
     env: dict[str, str] | None = None,
     hooks: list[Hook] | None = None,
     overlays: list[SourceOverlay] | None = None,
     strictness: Strictness = "exec",
 ) -> Run:
     """Build a tracked vLLM serving ``Run`` (single-node or multi-node pipeline parallel)."""
-    res = dataclasses.replace(resources) if resources is not None else Resources(gpus_per_node=4)
+    res = (
+        dataclasses.replace(resources)
+        if resources is not None
+        else Resources(gpus_per_node=4, env="vllm")
+    )
     if pp > 1 and tp * pp != res.nodes * res.gpus_per_node:
         raise ValueError(
             f"For pp > 1, tp * pp ({tp * pp}) must equal nodes * gpus_per_node ({res.nodes * res.gpus_per_node})."
@@ -104,6 +109,7 @@ def serve(
         env=dict(env or {}),
         hooks=list(hooks or []),
         overlays=list(overlays or []),
+        parent=parent,
         inputs={"model": model},
         strictness=strictness,
     )
@@ -121,6 +127,7 @@ def serve_pd(
     prefill_port: int = 8100,
     decode_port: int = 8200,
     resources: Resources | None = None,
+    parent: str | Run | None = None,
     env: dict[str, str] | None = None,
     hooks: list[Hook] | None = None,
     overlays: list[SourceOverlay] | None = None,
@@ -131,7 +138,7 @@ def serve_pd(
     res = (
         dataclasses.replace(resources)
         if resources is not None
-        else Resources(nodes=total_nodes, gpus_per_node=4)
+        else Resources(nodes=total_nodes, gpus_per_node=4, env="vllm")
     )
     res.nodes = max(res.nodes, total_nodes)
 
@@ -176,6 +183,7 @@ def serve_pd(
         env=dict(env or {}),
         hooks=list(hooks or []),
         overlays=list(overlays or []),
+        parent=parent,
         inputs={"model": model},
         strictness=strictness,
     )
