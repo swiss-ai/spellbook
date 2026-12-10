@@ -1,0 +1,307 @@
+"""Unit tests for Layer 1 EDF merge, Step materialization, shims, and flat launch.sh."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from spellbook.runner import (
+    AutoRequeue,
+    Job,
+    ManifestTracker,
+    RayShim,
+    Resources,
+    SlackNotify,
+    Step,
+    TorchDistShim,
+    build_cache_env,
+    prepare_edf,
+)
+
+
+def test_prepare_edf_preserves_base_annotations_and_merges_mounts(tmp_path: Path) -> None:
+    base_edf = tmp_path / "base.toml"
+    base_edf.write_text(
+        'image = "/capstor/img/megachonk.sqsh"\n'
+        'mounts = ["/capstor/", "/iopsstor/"]\n'
+        'workdir = "${PWD}"\n'
+        "writable = true\n\n"
+        "[env]\n"
+        'PMIX_MCA_psec = "native"\n'
+        'CUSTOM_KEEP = "yes"\n\n'
+        "[annotations]\n"
+        'com.hooks.cxi.enabled = "false"\n'
+        'com.hooks.netstack.source = "artifact"\n'
+    )
+
+    out_edf = tmp_path / "merged.toml"
+    result = prepare_edf(
+        base_edf,
+        output_path=out_edf,
+        extra_mounts=["/iopsstor/dev/core:/opt/megatron-lm:ro", "/capstor/"],
+        jit_cache="tmp",
+    )
+    assert result == out_edf
+
+    parsed = tomllib.loads(out_edf.read_text())
+    assert parsed["image"] == "/capstor/img/megachonk.sqsh"
+    assert parsed["mounts"] == [
+        "/capstor/",
+        "/iopsstor/",
+        "/iopsstor/dev/core:/opt/megatron-lm:ro",
+    ]
+    # Base annotations must never be clobbered.
+    raw_out = out_edf.read_text()
+    assert 'com.hooks.cxi.enabled = "false"' in raw_out
+    assert 'com.hooks.netstack.source = "artifact"' in raw_out
+    assert parsed["annotations"]["com"]["hooks"]["cxi"]["enabled"] == "false"
+    assert parsed["annotations"]["com"]["hooks"]["netstack"]["source"] == "artifact"
+    # Base env preserved; cache env merged without touching $HOME.
+    assert parsed["env"]["CUSTOM_KEEP"] == "yes"
+    assert parsed["env"]["TRITON_CACHE_DIR"].startswith("/tmp/sb-jit-")
+
+
+def test_prepare_edf_returns_base_unchanged_when_no_edits(tmp_path: Path) -> None:
+    base_edf = tmp_path / "base.toml"
+    base_edf.write_text('image = "/capstor/img/test.sqsh"\n')
+    result = prepare_edf(base_edf, inject_cache_env=False)
+    assert result == base_edf.resolve()
+
+
+def test_prepare_edf_from_raw_image_uri(tmp_path: Path) -> None:
+    out_edf = tmp_path / "raw.toml"
+    prepare_edf(
+        "jfrog.svc.cscs.ch/docker-group-csstaff/alps-images/pytorch-cuda:26.07",
+        output_path=out_edf,
+        extra_mounts=["/capstor/ckpt:/ckpt:ro"],
+        jit_cache="ritom",
+    )
+    parsed = tomllib.loads(out_edf.read_text())
+    assert parsed["image"].startswith("jfrog.svc.cscs.ch/")
+    assert "/capstor/ckpt:/ckpt:ro" in parsed["mounts"]
+    assert parsed["writable"] is True
+    assert parsed["env"]["PMIX_MCA_psec"] == "native"
+    assert str(Path.home()) not in parsed["env"]["XDG_CACHE_HOME"]
+
+
+def test_build_cache_env_jit_modes() -> None:
+    ritom_env = build_cache_env("ritom", cache_root="/ritom/scratch/cscs/alice/cache")
+    assert ritom_env["XDG_CACHE_HOME"] == "/ritom/scratch/cscs/alice/cache"
+    assert ritom_env["TRITON_CACHE_DIR"] == "/ritom/scratch/cscs/alice/cache/triton"
+
+    tmp_env = build_cache_env("tmp", cache_root="/ritom/scratch/cscs/alice/cache", job_tag="42")
+    assert tmp_env["HF_HOME"] == "/ritom/scratch/cscs/alice/cache/huggingface"
+    assert tmp_env["TRITON_CACHE_DIR"] == "/tmp/sb-jit-42/triton"
+    assert tmp_env["FLASHINFER_WORKSPACE_BASE"] == "/tmp/sb-jit-42/flashinfer"
+
+
+def test_step_validation_and_dag_checks() -> None:
+    with pytest.raises(ValueError, match="exactly one"):
+        Step("bad")
+    with pytest.raises(ValueError, match="exactly one"):
+        Step("bad", command=["echo", "hi"], bash="echo hi")
+    with pytest.raises(ValueError, match="cannot set rank_shim"):
+        Step("bad", bash="echo hi", host=True, rank_shim=TorchDistShim())
+    with pytest.raises(ValueError, match="unknown step"):
+        Job("j", steps=[Step("a", command=["true"], wait_for=["missing"])])
+    with pytest.raises(ValueError, match="cycle"):
+        Job(
+            "j",
+            steps=[
+                Step("a", command=["true"], wait_for=["b"]),
+                Step("b", command=["true"], wait_for=["a"]),
+            ],
+        )
+
+
+def test_flat_launch_sh_for_simple_container_and_host_bash_jobs(tmp_path: Path) -> None:
+    edf = tmp_path / "env.toml"
+    edf.write_text('image = "/capstor/test.sqsh"\n')
+
+    # 1) Single container step + 0 hooks -> flat exec srun (no sb _batch)
+    job = Job(
+        name="simple-train",
+        steps=[Step("train", command=["python", "pretrain.py", "--lr", "3e-4"])],
+        resources=Resources(nodes=2, gpus_per_node=4, env=edf),
+    )
+    assert not job.needs_batch_runner()
+    launch = job.render(run_dir=tmp_path / "run1")
+    text = launch.read_text()
+    assert "exec srun " in text
+    assert "_batch" not in text
+    assert "--mpi=pmix" in text
+    assert "--network=disable_rdzv_get" in text
+    assert "--ntasks=8" in text
+    assert "python pretrain.py --lr 3e-4" in text
+
+    # 2) Single host inline bash step + 0 hooks -> flat exec bash steps/main.sh
+    bash_job = Job(
+        name="custom-host",
+        inputs={"model": "/capstor/ckpts/a3f19c"},
+        steps=[
+            Step(
+                "main",
+                host=True,
+                bash="""
+                    echo "Using $SB_INPUT_MODEL"
+                    echo 'single quotes preserved'
+                """,
+            )
+        ],
+        resources=Resources(nodes=1, gpus_per_node=4, env=edf),
+    )
+    assert not bash_job.needs_batch_runner()
+    bash_launch = bash_job.render(run_dir=tmp_path / "run2")
+    bash_text = bash_launch.read_text()
+    assert "_batch" not in bash_text
+    assert "export SB_INPUT_MODEL=/capstor/ckpts/a3f19c" in bash_text
+    assert "exec bash " in bash_text
+    step_script = (tmp_path / "run2" / "steps" / "main.sh").read_text()
+    assert "echo 'single quotes preserved'" in step_script
+
+
+def test_hooked_job_uses_batch_runner_and_emits_hook_sbatch_flags(tmp_path: Path) -> None:
+    edf = tmp_path / "env.toml"
+    edf.write_text('image = "/capstor/test.sqsh"\n')
+
+    job = Job(
+        name="prod-train",
+        steps=[Step("train", command=["python", "train.py"])],
+        resources=Resources(nodes=4, gpus_per_node=4, env=edf),
+        hooks=[ManifestTracker(), AutoRequeue(lead_sec=180), SlackNotify(webhook_env="MY_SLACK")],
+    )
+    assert job.needs_batch_runner()
+    launch = job.render(run_dir=tmp_path / "prod")
+    text = launch.read_text()
+    assert "#SBATCH --signal=B:USR1@180" in text
+    assert "#SBATCH --requeue" in text
+    assert "-m spellbook.cli _batch" in text
+
+    # Secret safety: SlackNotify must serialize only the env-var name.
+    job_json = json.loads((tmp_path / "prod" / "job.json").read_text())
+    slack_entry = next(h for h in job_json["hooks"] if h["symbol"].endswith("SlackNotify"))
+    assert slack_entry["params"]["webhook_env"] == "MY_SLACK"
+
+
+def test_torch_dist_shim_executes_and_sets_rank_env(tmp_path: Path) -> None:
+    shim_path = TorchDistShim(numa_bind=False, tmp_cache=True, master_port=29600).write(
+        tmp_path / "rank_shim.py"
+    )
+    env = dict(os.environ)
+    env.update(
+        {
+            "SLURM_PROCID": "3",
+            "SLURM_LOCALID": "1",
+            "SLURM_NTASKS": "8",
+            "SLURM_NODEID": "0",
+            "SLURM_JOB_ID": "99999",
+        }
+    )
+    for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "NODE_RANK", "MASTER_PORT"):
+        env.pop(k, None)
+
+    probe = (
+        "import json, os; print(json.dumps({"
+        "'RANK': os.environ['RANK'], "
+        "'LOCAL_RANK': os.environ['LOCAL_RANK'], "
+        "'WORLD_SIZE': os.environ['WORLD_SIZE'], "
+        "'MASTER_PORT': os.environ['MASTER_PORT'], "
+        "'TRITON_CACHE_DIR': os.environ['TRITON_CACHE_DIR']"
+        "}))"
+    )
+    res = subprocess.run(
+        [sys.executable, str(shim_path), "--", sys.executable, "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = json.loads(res.stdout.strip())
+    assert out["RANK"] == "3"
+    assert out["LOCAL_RANK"] == "1"
+    assert out["WORLD_SIZE"] == "8"
+    assert out["MASTER_PORT"] == "29600"
+    assert out["TRITON_CACHE_DIR"] == "/tmp/sb-cache-99999-r1/triton"
+
+
+def test_ray_shim_defaults_to_one_rank_per_node_and_strips_slurm_env(tmp_path: Path) -> None:
+    edf = tmp_path / "env.toml"
+    edf.write_text('image = "/capstor/nemo-rl.sqsh"\n')
+
+    job = Job(
+        name="nemorl-grpo",
+        steps=[
+            Step("train", command=["python", "run_grpo.py"], rank_shim=RayShim(gpus_per_node=4))
+        ],
+        resources=Resources(nodes=4, gpus_per_node=4, env=edf),
+    )
+    launch = job.render(run_dir=tmp_path / "run-ray")
+    text = launch.read_text()
+    # Ray runs one Slurm task per node across all nodes in a single srun step.
+    assert "--ntasks=4" in text
+    assert "--ntasks-per-node=1" in text
+    assert "--cpus-per-task=288" in text
+    assert "--kill-on-bad-exit=1" in text
+
+    # Execute the generated RayShim head path with fake ray + hostname binaries.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    ray_log = tmp_path / "ray_calls.log"
+    fake_ray = fake_bin / "ray"
+    fake_ray.write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "$@" >> {ray_log}\n'
+        'if [[ "$1" == "status" ]]; then\n'
+        '  printf "Active:\\n 1 node_aaa\\n\\nResources\\n 0.0/4.0 GPU\\n"\n'
+        "fi\n"
+        "exit 0\n"
+    )
+    fake_ray.chmod(0o755)
+    fake_hostname = fake_bin / "hostname"
+    fake_hostname.write_text("#!/usr/bin/env bash\necho 10.0.0.1\n")
+    fake_hostname.chmod(0o755)
+
+    shim_path = RayShim(
+        port=6389,
+        gpus_per_node=4,
+        numa_membind=None,
+        gpu_affinity_map=False,
+        ready_timeout=10,
+    ).write(tmp_path / "ray_shim.py")
+
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["SB_RUN_DIR"] = str(tmp_path / "ray-run")
+    env["SLURM_PROCID"] = "0"
+    env["SLURM_NNODES"] = "1"
+    env["SLURM_JOB_ID"] = "88888"
+    env["PMIX_RANK"] = "0"
+
+    driver_probe = (
+        "import json, os; print(json.dumps({"
+        "'RAY_ADDRESS': os.environ['RAY_ADDRESS'], "
+        "'HAS_SLURM': any(k.startswith('SLURM_') for k in os.environ), "
+        "'HAS_PMIX': any(k.startswith('PMIX') for k in os.environ), "
+        "'NOSET_CVD': os.environ.get('RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES')"
+        "}))"
+    )
+    res = subprocess.run(
+        [sys.executable, str(shim_path), "--", sys.executable, "-c", driver_probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = json.loads(res.stdout.strip())
+    assert out["RAY_ADDRESS"] == "10.0.0.1:6389"
+    assert out["HAS_SLURM"] is False
+    assert out["HAS_PMIX"] is False
+    assert out["NOSET_CVD"] == "1"
+    assert (tmp_path / "ray-run" / "ray-88888" / "driver-exit.txt").read_text().strip() == "0"
+    assert "start --node-ip-address=10.0.0.1" in ray_log.read_text()
