@@ -305,7 +305,6 @@ for noisy in ("BASH_ENV", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
 # Per-node RAM-backed compiler/JIT caches & NeMo-RL / Ray defaults.
 os.environ.setdefault("RAY_USAGE_STATS_ENABLED", "0")
 os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
-os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("NRL_REFIT_BUFFER_MEMORY_RATIO", "0.005")
@@ -342,10 +341,13 @@ if {self.gpu_affinity_map!r} and shutil.which("nvidia-smi"):
     (ray_state_dir / f"topology-{{proc_id}}.txt").write_text(topo.stdout)
     lines = []
     for raw_line in topo.stdout.splitlines():
-        m = re.match(r"^GPU(\\d+)\\s+.*\\s+(\\d+)(?:[,-]\\S*)?\\s+\\S+$", raw_line.strip())
-        if not m:
+        parts = raw_line.split()
+        if len(parts) < 3 or not re.fullmatch(r"GPU\\d+", parts[0]):
             continue
-        gpu, numa_node = m.group(1), m.group(2)
+        gpu = parts[0][3:]
+        numa_node = re.split(r"[,-]", parts[-2])[0]
+        if not numa_node.isdigit():
+            raise SystemExit(f"Cannot parse NUMA node from nvidia-smi topo line: {{raw_line!r}}")
         cpulist_path = Path(f"/sys/devices/system/node/node{{numa_node}}/cpulist")
         cpulist = cpulist_path.read_text().strip() if cpulist_path.is_file() else ""
         if not cpulist:

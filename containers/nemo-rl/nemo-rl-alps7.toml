@@ -1,0 +1,24 @@
+# Consolidated Alps GH200 NeMo-RL EDF (alps-extended-images/Alps-Images/apps/nemo-rl).
+# Includes NeMo-RL, Megatron-Core, Megatron-Bridge, vLLM (Apertus2 fork), and Gym client.
+image = "jfrog.svc.cscs.ch/docker-group-csstaff/alps-images/nemo-rl-cuda:alps7-dev-62e3c495bd4200880fc6c652bf9fc68c"
+
+mounts = [
+    "/capstor/",
+    "/iopsstor/",
+    "/ritom/",
+    "${HOME}:${HOME}",
+]
+
+workdir = "/tmp"
+writable = true
+
+[env]
+PATH = "/usr/local/lib/python3.12/dist-packages/torch_tensorrt/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/mpi/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/ucx/bin:/opt/amazon/efa/bin:/opt/tensorrt/bin"
+PMIX_MCA_psec = "native"
+NCCL_PXN_DISABLE = "1"
+NCCL_CROSS_NIC = "0"
+UCCL_EP_TRANSPORT = "cxi"
+
+[annotations]
+com.hooks.cxi.enabled = "false"
+com.hooks.netstack.source = "host"

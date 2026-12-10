@@ -78,7 +78,7 @@ uv run sb diff <hash_a> <hash_b>
 uv run sb tree [hash]
 ```
 
-Optional thin Layer 3 adapters live in `spellbook.adapters` (`megatron`, `nemorl`, `vllm`, `lm_eval`, `bridge`), compiling each framework's native options into standard `Run`s linked by hash.
+Optional thin Layer 3 adapters live in `spellbook.adapters` (`megatron`, `nemorl`, `vllm`, `lm_eval`, `bridge`), compiling each framework's native options into standard `Run`s linked by hash. Bundled Alps EDFs live in `containers/megatron/apertus2-megatron.toml` (default) and `containers/nemo-rl/nemo-rl-alps7.toml` (`env="nemo-rl"`), with runnable examples in `examples/v2_quickstart.py` and `examples/v2_nemorl_quickstart.py`.
 
 ### `csv` — export experiments to a CSV file
 

@@ -128,6 +128,17 @@ def test_end_to_end_hash_connected_lifecycle_across_all_adapters(tmp_path: Path)
         f"{p_exp.run_dir / 'outputs' / 'hf'}:{p_exp.run_dir / 'outputs' / 'hf'}:ro"
         in p_rl.job.resources.extra_mounts
     )
+    rl_script = (p_rl.run_dir / "steps" / "nemorl.sh").read_text()
+    assert "cd /opt/nemo-rl" in rl_script
+    assert "NRL_JOB_START_EPOCH" in rl_script
+    assert "logger.log_dir=$SB_RUN_DIR/outputs/nemorl_logs" in rl_script
+
+    # Default NeMo-RL resources resolve the bundled Alps7 NeMo-RL EDF.
+    rl_default = nemorl.train(
+        "grpo-default", config="/opt/nemo-rl/examples/configs/grpo_smoke.yaml"
+    )
+    p_rl_default = rl_default.prepare(store)
+    assert p_rl_default.manifest["env"]["path"].endswith("containers/nemo-rl/nemo-rl-alps7.toml")
 
     # Verify the full connected lineage tree from pretrain -> bridge -> {lm_eval, vllm, nemorl}
     tree = lineage_tree(store, ref=p_exp.run_id)

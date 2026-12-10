@@ -32,7 +32,11 @@ def train(
     strictness: Strictness = "exec",
 ) -> Run:
     """Build a tracked NeMo-RL ``Run`` using the Alps GH200 ``RayShim``."""
-    res = dataclasses.replace(resources) if resources is not None else Resources(gpus_per_node=4)
+    res = (
+        dataclasses.replace(resources)
+        if resources is not None
+        else Resources(gpus_per_node=4, env="nemo-rl")
+    )
     if train_nodes is not None or gen_nodes is not None:
         t_nodes = train_nodes or 0
         g_nodes = gen_nodes or 0
@@ -84,7 +88,16 @@ def train(
 
     model_override = ' "policy.model_name=$SB_INPUT_MODEL"' if init_from is not None else ""
     ckpt_override = ' "checkpointing.checkpoint_dir=$SB_RUN_DIR/outputs/checkpoints"'
-    driver_bash = f"{setup_cfg}exec {shlex.join(driver_parts)}{model_override}{ckpt_override}\n"
+    log_override = ' "logger.log_dir=$SB_RUN_DIR/outputs/nemorl_logs"'
+    # NeMo-RL recipes resolve relative assets (e.g. examples/prompts/cot.txt) from the repo root.
+    ep_path = Path(entrypoint)
+    nemo_root = str(ep_path.parents[1]) if len(ep_path.parts) >= 3 else str(ep_path.parent)
+    driver_bash = (
+        f"{setup_cfg}"
+        'export NRL_JOB_START_EPOCH="${NRL_JOB_START_EPOCH:-$(date +%s)}"\n'
+        f"cd {shlex.quote(nemo_root)}\n"
+        f"exec {shlex.join(driver_parts)}{model_override}{ckpt_override}{log_override}\n"
+    )
 
     ray_shim = RayShim(
         port=ray_port,
