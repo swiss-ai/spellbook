@@ -26,14 +26,19 @@ from spellbook.adapters import megatron
 SINGLE_NODE = Resources(nodes=1, gpus_per_node=4, time="00:15:00")
 MEGATRON_SCRIPT = os.environ.get("MEGATRON_ENTRYPOINT", "/opt/megatron-lm/pretrain_gpt.py")
 
-# Mount a local Megatron-LM checkout read-only into /opt/megatron-lm when available.
-_DEFAULT_CHECKOUT = Path(
-    os.environ.get("MEGATRON_PATH", str(Path.home() / "open_source" / "Megatron-LM-MoE"))
-)
+# Mount swiss-ai/Megatron-LM-MoE@main read-only into /opt/megatron-lm by default;
+# set MEGATRON_PATH=/path/to/checkout to test a local working tree instead.
+_LOCAL_MEGATRON = os.environ.get("MEGATRON_PATH")
 OVERLAYS = (
-    [SourceOverlay(mount="/opt/megatron-lm", checkout=_DEFAULT_CHECKOUT)]
-    if (_DEFAULT_CHECKOUT / ".git").exists()
-    else []
+    [SourceOverlay(mount="/opt/megatron-lm", checkout=Path(_LOCAL_MEGATRON))]
+    if _LOCAL_MEGATRON
+    else [
+        SourceOverlay(
+            mount="/opt/megatron-lm",
+            repo=megatron.SWISSAI_MEGATRON_REPO,
+            ref=os.environ.get("MEGATRON_REF", "main"),
+        )
+    ]
 )
 
 # Tiny ~45M dense GPT model with mock data — fast enough to test end-to-end on 1 node.

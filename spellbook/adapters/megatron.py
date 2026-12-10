@@ -19,6 +19,9 @@ from spellbook.runner import (
 )
 from spellbook.store import Run, Strictness
 
+SWISSAI_MEGATRON_REPO = "https://github.com/swiss-ai/Megatron-LM-MoE.git"
+
+
 # Keys that affect execution/numerics path rather than model/algorithm semantics.
 _EXEC_KEYS = frozenset(
     {

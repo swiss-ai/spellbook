@@ -230,9 +230,13 @@ class SourceOverlay:
             else:
                 assert self.repo is not None and self.ref is not None
                 base_kind = "ref"
-                _run_git(["clone", "--no-checkout", self.repo, str(stage)])
-                _run_git(["-C", str(stage), "fetch", "origin", self.ref])
-                _run_git(["-C", str(stage), "checkout", "--detach", "FETCH_HEAD"])
+                _run_git(["init", "-q", str(stage)])
+                _run_git(["-C", str(stage), "remote", "add", "origin", self.repo])
+                try:
+                    _run_git(["-C", str(stage), "fetch", "--depth=1", "origin", self.ref])
+                except RuntimeError:
+                    _run_git(["-C", str(stage), "fetch", "origin", self.ref])
+                _run_git(["-C", str(stage), "checkout", "-q", "--detach", "FETCH_HEAD"])
                 base_sha = _run_git(["-C", str(stage), "rev-parse", "HEAD"])
 
             for p in patch_paths:
