@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import shlex
+from pathlib import Path
 from typing import Any
 
 from spellbook.megatron.flags import to_args as megatron_to_args
@@ -139,11 +140,17 @@ def train(
         load_snippet = ' --load "$SB_INPUT_MODEL"'
 
     # Use inline rank script so $SB_RUN_DIR, $SB_INPUT_MODEL, and optional $SB_DEBUGPY_ARGS expand cleanly.
+    megatron_root = str(Path(entrypoint).parent)
     quoted_rest = shlex.join([entrypoint, *cli_args])
     bash_body = (
+        f'export PYTHONPATH={shlex.quote(megatron_root)}:"${{PYTHONPATH:-}}"\n'
         f"exec python3 ${{SB_DEBUGPY_ARGS:-}} {quoted_rest} "
         f'--save "$SB_RUN_DIR/outputs/checkpoints"{load_snippet}\n'
     )
+
+    run_env = {"CUDA_DEVICE_MAX_CONNECTIONS": "1"}
+    if env:
+        run_env.update(env)
 
     res = dataclasses.replace(resources) if resources is not None else Resources()
     step = Step(
@@ -166,7 +173,7 @@ def train(
         exec_spec=exec_spec,
         steps=[step],
         resources=res,
-        env=dict(env or {}),
+        env=run_env,
         hooks=list(hooks or []),
         overlays=list(overlays or []),
         parent=parent,

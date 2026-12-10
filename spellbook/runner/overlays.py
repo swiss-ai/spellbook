@@ -24,9 +24,14 @@ _GIT_ENV_DEFAULTS = {
     "GIT_COMMITTER_NAME": "Spellbook Overlay",
     "GIT_AUTHOR_EMAIL": "spellbook@local.invalid",
     "GIT_COMMITTER_EMAIL": "spellbook@local.invalid",
-    "GIT_CONFIG_COUNT": "1",
+    # Bound git worker threads so 288-core Alps login nodes never hit user thread limits.
+    "GIT_CONFIG_COUNT": "3",
     "GIT_CONFIG_KEY_0": "commit.gpgsign",
     "GIT_CONFIG_VALUE_0": "false",
+    "GIT_CONFIG_KEY_1": "pack.threads",
+    "GIT_CONFIG_VALUE_1": "1",
+    "GIT_CONFIG_KEY_2": "index.threads",
+    "GIT_CONFIG_VALUE_2": "1",
 }
 
 
@@ -189,42 +194,46 @@ class SourceOverlay:
                 if not src_path.is_dir():
                     raise FileNotFoundError(f"Overlay checkout not found: {src_path}")
                 top = Path(
-                    _run_git(["-C", str(src_path), "rev-parse", "--show-toplevel"])
+                    _run_git(
+                        [
+                            "-c",
+                            f"safe.directory={src_path}",
+                            "-C",
+                            str(src_path),
+                            "rev-parse",
+                            "--show-toplevel",
+                        ]
+                    )
                 ).resolve()
                 if top != src_path.resolve():
                     raise ValueError(f"Overlay checkout must be a Git repository root: {src_path}")
 
-                _run_git(
-                    [
-                        "-c",
-                        f"safe.directory={src_path}",
-                        "clone",
-                        "--no-hardlinks",
-                        "--no-checkout",
-                        str(src_path),
-                        str(stage),
-                    ]
+                base_sha = _run_git(
+                    ["-c", f"safe.directory={src_path}", "-C", str(src_path), "rev-parse", "HEAD"]
                 )
-                _run_git(["-C", str(stage), "reset", "--mixed", "--quiet", "HEAD"])
+                stage.mkdir(parents=True, exist_ok=True)
+                _run_git(["init", "-q", str(stage)])
                 submodules = _list_submodules(src_path)
                 _copy_working_tree(src_path, stage, submodules=submodules)
-                add_args = ["-C", str(stage), "add", "-A", "--", "."]
-                add_args.extend(f":(exclude,literal){s}" for s in submodules)
-                _run_git(add_args)
-                diff_check = subprocess.run(
-                    ["git", "-C", str(stage), "diff", "--cached", "--quiet"],
-                    check=False,
+                _run_git(["-C", str(stage), "add", "-A", "--", "."])
+                _run_git(
+                    [
+                        "-C",
+                        str(stage),
+                        "commit",
+                        "-q",
+                        "--allow-empty",
+                        "-m",
+                        "Snapshot overlay working tree",
+                    ]
                 )
-                if diff_check.returncode != 0:
-                    _run_git(["-C", str(stage), "commit", "-m", "Snapshot overlay working tree"])
             else:
                 assert self.repo is not None and self.ref is not None
                 base_kind = "ref"
                 _run_git(["clone", "--no-checkout", self.repo, str(stage)])
                 _run_git(["-C", str(stage), "fetch", "origin", self.ref])
                 _run_git(["-C", str(stage), "checkout", "--detach", "FETCH_HEAD"])
-
-            base_sha = _run_git(["-C", str(stage), "rev-parse", "HEAD"])
+                base_sha = _run_git(["-C", str(stage), "rev-parse", "HEAD"])
 
             for p in patch_paths:
                 _run_git(["-C", str(stage), "apply", "--index", str(p)])

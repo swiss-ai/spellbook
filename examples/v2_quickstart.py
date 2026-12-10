@@ -16,13 +16,24 @@ Submit a single run live (with your Slurm defaults or SB_ACCOUNT/SB_PARTITION):
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
-from spellbook import AutoRequeue, Resources, Run, Step, Vetnode
+from spellbook import AutoRequeue, Resources, Run, SourceOverlay, Step, Vetnode
 from spellbook.adapters import megatron
 
 # Single-node (4-GPU) Alps resources; account/partition inherit Slurm or $SB_ACCOUNT/$SB_PARTITION.
 SINGLE_NODE = Resources(nodes=1, gpus_per_node=4, time="00:15:00", env="megachonk")
 MEGATRON_SCRIPT = os.environ.get("MEGATRON_ENTRYPOINT", "/opt/megatron-lm/pretrain_gpt.py")
+
+# Mount a local Megatron-LM checkout read-only into /opt/megatron-lm when available.
+_DEFAULT_CHECKOUT = Path(
+    os.environ.get("MEGATRON_PATH", str(Path.home() / "open_source" / "Megatron-LM-MoE"))
+)
+OVERLAYS = (
+    [SourceOverlay(mount="/opt/megatron-lm", checkout=_DEFAULT_CHECKOUT)]
+    if (_DEFAULT_CHECKOUT / ".git").exists()
+    else []
+)
 
 # Tiny ~45M dense GPT model with mock data — fast enough to test end-to-end on 1 node.
 TINY_CFG = {
@@ -48,6 +59,7 @@ TINY_CFG = {
     "lr_warmup_iters": 2,
     "train_iters": 20,
     "eval_iters": 0,
+    "eval_interval": 100,
     "save_interval": 10,
     "log_interval": 1,
     "tp": 1,
@@ -64,6 +76,7 @@ base = megatron.train(
     TINY_CFG,
     entrypoint=MEGATRON_SCRIPT,
     resources=SINGLE_NODE,
+    overlays=OVERLAYS,
     hooks=[Vetnode(), AutoRequeue()],
     strictness="exec",
 )
@@ -75,6 +88,7 @@ tp2 = megatron.train(
     parent=base,
     entrypoint=MEGATRON_SCRIPT,
     resources=SINGLE_NODE,
+    overlays=OVERLAYS,
     hooks=[Vetnode(), AutoRequeue()],
     strictness="exec",
 )
@@ -86,6 +100,7 @@ lr_high = megatron.train(
     parent=base,
     entrypoint=MEGATRON_SCRIPT,
     resources=SINGLE_NODE,
+    overlays=OVERLAYS,
     hooks=[Vetnode(), AutoRequeue()],
     strictness="exec",
 )
