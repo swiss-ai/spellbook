@@ -10,6 +10,14 @@ from spellbook.store.query import (
     list_runs,
     show_run,
 )
+from spellbook.store.watcher import (
+    detect_latest_step,
+    render_watcher_script,
+    watch_check,
+    watch_list,
+    watch_start,
+    watch_stop,
+)
 
 __all__ = [
     "HashSet",
@@ -21,10 +29,16 @@ __all__ = [
     "canonicalize",
     "compute_hashes",
     "default_store_root",
+    "detect_latest_step",
     "diff_runs",
     "format_diff",
     "format_tree",
     "lineage_tree",
     "list_runs",
+    "render_watcher_script",
     "show_run",
+    "watch_check",
+    "watch_list",
+    "watch_start",
+    "watch_stop",
 ]

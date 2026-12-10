@@ -1,118 +1,47 @@
 # Inference
 
-Spellbook provides separate Slurm launchers for Megatron dynamic inference, ordinary vLLM serving, and disaggregated vLLM prefill/decode serving. Model- and checkpoint-specific configurations should live in the repository that owns those artifacts. All launchers use the backend-neutral `tools.inference.client`.
+Spellbook provides vLLM serving via Layer 3 ([`spellbook.adapters.vllm`](../../spellbook/adapters/vllm.py)), plus standalone launchers for Megatron dynamic inference, specialized multi-node vLLM topologies, and a zero-dependency HTTP client (`tools.inference.client`).
 
-## Megatron
+## Spellbook v2: `vllm.serve` & `vllm.serve_pd`
 
-The Megatron launcher uses one Slurm task per GPU, not `torchrun`. Every task starts one Megatron process using `SLURM_PROCID`, `SLURM_LOCALID`, and `SLURM_NTASKS`, with CPU and memory bound to the matching NUMA node. Quart and Hypercorn are installed once per node inside the containerized `srun` step before the server starts.
-
-A complete placeholder configuration is available at [`examples/megatron_server.py`](examples/megatron_server.py). Replace its paths and Slurm settings, then inspect or submit it with:
-
-```bash
-python -m tools.inference.examples.megatron_server render
-python -m tools.inference.examples.megatron_server submit
-```
-
-Minimal configuration shape:
+Use `spellbook.adapters.vllm` for hash-connected single-node, multi-node pipeline-parallel (`pp > 1`), or 3-step disaggregated prefill/decode serving (`env="vllm"` by default, using [`containers/vllm/vllm-alps7.toml`](../../containers/vllm/vllm-alps7.toml)):
 
 ```python
-from tools.inference.megatron_server import MegatronServerConfig, submit
+from spellbook import Resources, Vetnode
+from spellbook.adapters import vllm
 
-submit(
-    MegatronServerConfig(
-        name="my-model-step-3000",
-        checkpoint="/path/to/checkpoint/root",
-        ckpt_step=3000,
-        tokenizer_model="/path/to/tokenizer",
-        megatron_path="/path/to/Megatron-LM",  # Local checkout or Git URL.
-        megatron_commit="<commit-or-branch>",
-        tensor_parallel_size=1,
-        expert_parallel_size=8,
-        nodes=2,
-        gpus_per_node=4,
-        megatron_args={
-            "moe_token_dispatcher_type": "alltoall",
-            "moe_router_load_balancing_type": "quantile_balancing",
-            "moe_router_quantile_balancing_method": "histogram",
-            "attention_output_gate": True,
-        },
-        account="infra01",
-        partition="normal",
-        container_edf="apertus2-alps4-temp",
-        container_mounts="${SCRATCH}:${SCRATCH},${HOME}:${HOME},/capstor:/capstor,/iopsstor:/iopsstor",
-        srun_extra_args="--network=disable_rdzv_get",
-    )
+srv = vllm.serve(
+    "qwen3-serve",
+    model="Qwen/Qwen3-0.6B",  # or an upstream Bridge export hash
+    tp=1,
+    port=8000,
+    vllm_args={"dtype": "bfloat16", "max_model_len": 2048},
+    resources=Resources(nodes=1, gpus_per_node=1, env="vllm"),
+    hooks=[Vetnode()],
 )
 ```
 
-Use `render(cfg)` to inspect the sbatch script without submitting it. `nodes * gpus_per_node` determines the total Slurm task/world count; configure tensor, pipeline, and expert parallelism so the model is actually sharded across that world. Keep `host=None` (the default) for multi-node jobs: Megatron then advertises each compute node's routable hostname while its rank-0 HTTP frontend still binds to all interfaces.
+For coordinated serve + evaluate in one job (with automatic server teardown after evaluation), see [`examples/v2_vllm_eval_quickstart.py`](../../examples/v2_vllm_eval_quickstart.py).
 
-`megatron_path` accepts a local checkout or Git URL, and `megatron_commit` pins a commit or branch. Like experiment launches, container jobs remove the existing Megatron copy before copying the selected checkout to `megatron_container_path` (default: `/opt/megatron`).
+## Standalone HTTP Client (`tools.inference.client`)
 
-`megatron_args` accepts new Megatron options without changes to Spellbook: keys use the same `snake_case` to `--kebab-case` conversion as experiment fields, `True` emits a bare flag, and `None`/`False` omit it.
-
-## vLLM
-
-`VLLMServerConfig` defaults to one native vLLM parent per node for dense or TP>1 serving. vLLM then creates its local GPU workers; the launcher does not use `torchrun` or Ray. The first node hosts the API and data-parallel coordinator. Other nodes use `--headless` and advertise their data-parallel rank range. Coordinator URLs use resolved compute-node IPv4 addresses.
-
-TP=1 MoE (`enable_expert_parallel=True`) automatically uses external data parallelism: one Slurm task and vLLM DP rank per GPU. Each rank gets a node-local compiler cache and distinct HTTP port (`port + local GPU index`); Slurm binds its CPU cores and local memory to the matching GPU/NUMA node. Route requests across every rank endpoint (`http://<node>:<port+local-GPU-index>`). Set `external_data_parallel=False` to force the compatible per-node launcher; set it to `True` to request per-GPU mode explicitly (which requires TP=1 MoE).
+The stdlib client works against any running vLLM or Megatron server with no extra dependencies:
 
 ```bash
-python -m tools.inference.examples.vllm_server render
-python -m tools.inference.examples.vllm_server submit
+export INFERENCE_SERVER_URL="http://${COMPUTE_HOST}:8000"
+export INFERENCE_MODEL="Qwen/Qwen3-0.6B"
+
+uv run python -m tools.inference.client health
+uv run python -m tools.inference.client completion "The capital of Switzerland is" --max-tokens 32
+uv run python -m tools.inference.client interactive --chat --max-tokens 128
 ```
 
-Set `pipeline_parallel_size` above 1 to launch one pipeline-parallel engine instead
-of data-parallel replicas. For example, use `nodes=4`, `gpus_per_node=4`,
-`tensor_parallel_size=4`, and `pipeline_parallel_size=4`. TP × PP must match the
-allocated GPUs. Use a vLLM image that supports multi-node multiprocessing (`mp`).
-Only node 0 serves HTTP; the other nodes are headless. `data_parallel_rpc_port`
-sets the master port in this mode. Do not pass topology flags through `vllm_args`.
+For local laptop access, tunnel through a login node: `ssh -L 8000:${COMPUTE_HOST}:8000 USER@LOGIN_HOST`.
 
-Pass additional engine flags through `vllm_args`. JSON-valued flags must be serialized strings, for example `model_loader_extra_config='{"distributed":true,"concurrency":16}'`.
+## Standalone Launchers (`tools.inference.*`)
 
-`VLLMPDServerConfig` is deliberately separate. It allocates distinct prefill and decode node groups, launches native vLLM data parallelism in each group, and starts a configurable vLLM-compatible PD proxy. TP=1 defaults to one rank per GPU with vLLM's native MP executor and Slurm-local GPU placement; all ranks are started in one shared Slurm step, avoiding separate-step VNI isolation. TP>1 keeps the per-node launcher. Set `external_data_parallel=False` to force the per-node mode. Route requests across each prefill and decode rank endpoint. The validated Alps topology uses DeepEP high-throughput for prefill, DeepEP low-latency for decode, and `NixlConnector` with the UCCL plugin for KV transfer.
+These launchers remain available for advanced topologies not yet wrapped by `spellbook.adapters.vllm`:
 
-```bash
-export VLLM_PD_PROXY_SCRIPT=/path/to/vllm/examples/disaggregated/disaggregated_serving/disagg_proxy_multiturn.py
-python -m tools.inference.examples.vllm_pd_server render
-python -m tools.inference.examples.vllm_pd_server submit
-```
-
-The PD launcher sets `UCCL_EP_TRANSPORT=cxi`, `UCCL_P2P_TRANSPORT=cxi`, and `VLLM_SSM_CONV_STATE_LAYOUT=DS`. The Apertus2 image supports `UCCL_EP_DISPATCH_CONFIG` and `UCCL_EP_COMBINE_CONFIG`; the example includes the EP8 values validated on four-GPU Alps nodes. Do not reuse those tuning values for a different EP size without benchmarking.
-
-## Client
-
-The job log prints its compute hostname. A small standard-library client is included, so no Python dependencies or hand-written curl payloads are needed:
-
-```bash
-export INFERENCE_SERVER_URL="http://${COMPUTE_HOST}:5000"
-export INFERENCE_MODEL="model"  # Required by vLLM; optional for Megatron.
-python -m tools.inference.client health
-python -m tools.inference.client interactive --max-tokens 128
-
-# Or preserve message history when the tokenizer has a chat template:
-python -m tools.inference.client interactive --chat --system "You are a helpful assistant."
-
-# One-shot requests remain available:
-python -m tools.inference.client completion "The capital of Switzerland is" --max-tokens 32
-python -m tools.inference.client chat "What is the capital of Switzerland?" --max-tokens 32
-```
-
-The same requests can be sent with curl from a cluster login node:
-
-```bash
-curl "http://${COMPUTE_HOST}:5000/v1/health"
-curl "http://${COMPUTE_HOST}:5000/v1/completions" \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt":"The capital of Switzerland is","max_tokens":32,"temperature":0}'
-```
-
-For laptop access, tunnel through a login node:
-
-```bash
-ssh -L 5000:${COMPUTE_HOST}:5000 USER@LOGIN_HOST
-curl http://localhost:5000/v1/health
-```
-
-The API has `GET /v1/health`, `POST /v1/completions`, and `POST /v1/chat/completions`. It is only approximately OpenAI-compatible and has no built-in authentication. Do not expose it beyond trusted cluster networks.
+- **Megatron dynamic inference (`tools.inference.megatron_server`):** One Slurm task per GPU (no `torchrun`) with NUMA binding. See `python -m tools.inference.examples.megatron_server render|submit`.
+- **vLLM DP / EP / PP (`tools.inference.vllm_server`):** Native per-node vLLM parent for dense/TP>1/PP>1, and external per-GPU DP for TP=1 MoE (`enable_expert_parallel=True`). See `python -m tools.inference.examples.vllm_server render|submit`.
+- **Disaggregated Prefill/Decode (`tools.inference.vllm_pd_server`):** Allocates separate prefill and decode node groups in one shared `srun` step (DeepEP HT prefill, DeepEP LL decode, NIXL/UCCL CXI KV transfer) plus a PD proxy. See `python -m tools.inference.examples.vllm_pd_server render|submit`.

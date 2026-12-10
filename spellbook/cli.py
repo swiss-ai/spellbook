@@ -32,6 +32,7 @@ from spellbook.store.query import (
     list_runs,
     show_run,
 )
+from spellbook.store.watcher import watch_check, watch_list, watch_start, watch_stop
 
 
 def _add_resource_flags(parser: argparse.ArgumentParser, *, default_time: str = "01:00:00") -> None:
@@ -346,6 +347,95 @@ def _cmd_tree(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_watch_start(args: argparse.Namespace) -> int:
+    store = Store(args.store) if args.store else Store()
+    res = watch_start(
+        args.factory,
+        target=args.target,
+        store=store,
+        watcher_id=args.name,
+        interval_minutes=args.interval,
+        account=args.account,
+        partition=args.partition,
+        qos=args.qos,
+        reservation=args.reservation,
+        singleton=args.singleton,
+        stop_on_done=args.stop_on_done,
+        pass_env=list(args.pass_env),
+        env_allowlist=_parse_allowlist(args.env_allowlist),
+        inherit_env=bool(args.inherit_env),
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        _emit(res, as_json=True)
+    elif res.get("dry_run"):
+        print(f"[dry-run] watcher {res['watcher_id']} -> {res['script_path']}")
+    else:
+        print(
+            f"[watching] {res['watcher_id']} slurm={res['job_id']} "
+            f"(every {res['interval_minutes']}m; stop with: sb watch stop {res['watcher_id']})"
+        )
+    return 0
+
+
+def _cmd_watch_check(args: argparse.Namespace) -> int:
+    store = Store(args.store) if args.store else Store()
+    res = watch_check(
+        args.factory,
+        target=args.target,
+        store=store,
+        watcher_id=args.name,
+        step=args.step,
+        singleton=args.singleton,
+        stop_on_done=args.stop_on_done,
+        pass_env=list(args.pass_env),
+        env_allowlist=_parse_allowlist(args.env_allowlist),
+        inherit_env=bool(args.inherit_env),
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        _emit(res, as_json=True)
+    else:
+        action = res["action"]
+        if action == "noop":
+            print(f"[watch] {res['watcher_id']}: noop ({res['reason']})")
+        elif action == "stopped":
+            print(f"[watch] {res['watcher_id']}: stopped ({res['reason']})")
+        else:
+            print(f"[watch] {res['watcher_id']}: {action} step={res['step']} ({res['ckpt_ref']})")
+    return 0
+
+
+def _cmd_watch_stop(args: argparse.Namespace) -> int:
+    store = Store(args.store) if args.store else Store()
+    res = watch_stop(args.watcher_id, store=store, dry_run=args.dry_run)
+    if args.json:
+        _emit(res, as_json=True)
+    else:
+        print(f"[watch] stop requested for {res['watcher_id']}")
+    return 0
+
+
+def _cmd_watch_ls(args: argparse.Namespace) -> int:
+    store = Store(args.store) if args.store else Store()
+    items = watch_list(store)
+    if args.json:
+        _emit(items, as_json=True)
+        return 0
+    if not items:
+        print(f"No watchers found in {store.root}")
+        return 0
+    print(f"{'WATCHER':<28} {'TARGET':<14} {'INTERVAL':<10} {'STEPS':<16} {'STOPPED'}")
+    for item in items:
+        steps_str = ",".join(str(s) for s in item.get("submitted_steps", [])) or "-"
+        print(
+            f"{item['watcher_id']:<28} {item.get('target', '')!s:<14} "
+            f"{str(item.get('interval_minutes', '?')) + 'm':<10} "
+            f"{steps_str:<16} {item.get('stop_requested', False)}"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sb",
@@ -483,6 +573,74 @@ def build_parser() -> argparse.ArgumentParser:
     p_tree.add_argument("--store", default=None)
     p_tree.add_argument("--json", action="store_true")
     p_tree.set_defaults(func=_cmd_tree)
+
+    # sb watch
+    p_watch = sub.add_parser(
+        "watch", help="Self-scheduling sbatch checkpoint watcher for automatic evals."
+    )
+    watch_sub = p_watch.add_subparsers(dest="watch_cmd", required=True)
+
+    p_ws = watch_sub.add_parser("start", help="Start a self-scheduling sbatch watcher chain.")
+    p_ws.add_argument("factory", help="Python file defining on_checkpoint(ckpt_ref, step).")
+    p_ws.add_argument("--target", required=True, help="Run hash or checkpoint directory to watch.")
+    p_ws.add_argument("--name", default=None, help="Watcher ID (defaults to <factory>-<target>).")
+    p_ws.add_argument(
+        "--interval", type=int, default=60, help="Minutes between checks (default: 60)."
+    )
+    p_ws.add_argument(
+        "--account", default=os.environ.get("SB_ACCOUNT") or os.environ.get("SBATCH_ACCOUNT")
+    )
+    p_ws.add_argument(
+        "--partition", default=os.environ.get("SB_PARTITION") or os.environ.get("SBATCH_PARTITION")
+    )
+    p_ws.add_argument("--qos", default=None)
+    p_ws.add_argument("--reservation", default=None)
+    p_ws.add_argument(
+        "--singleton",
+        action="store_true",
+        help="Add --dependency=singleton on the final downstream Run to serialize evals.",
+    )
+    p_ws.add_argument(
+        "--stop-on-done",
+        action="store_true",
+        help="Stop rescheduling once the watched Run is COMPLETED and its last step is submitted.",
+    )
+    p_ws.add_argument("--env-allowlist", default=None)
+    p_ws.add_argument("--pass-env", action="append", default=[])
+    p_ws.add_argument("--inherit-env", action="store_true")
+    p_ws.add_argument("--store", default=None)
+    p_ws.add_argument("--dry-run", action="store_true")
+    p_ws.add_argument("--json", action="store_true")
+    p_ws.set_defaults(func=_cmd_watch_start)
+
+    p_wc = watch_sub.add_parser("check", help="Run a one-shot checkpoint check.")
+    p_wc.add_argument("factory", help="Python file defining on_checkpoint(ckpt_ref, step).")
+    p_wc.add_argument("--target", required=True, help="Run hash or checkpoint directory to watch.")
+    p_wc.add_argument("--name", default=None)
+    p_wc.add_argument(
+        "--step", type=int, default=None, help="Force submission for a specific step."
+    )
+    p_wc.add_argument("--singleton", action="store_true")
+    p_wc.add_argument("--stop-on-done", action="store_true")
+    p_wc.add_argument("--env-allowlist", default=None)
+    p_wc.add_argument("--pass-env", action="append", default=[])
+    p_wc.add_argument("--inherit-env", action="store_true")
+    p_wc.add_argument("--store", default=None)
+    p_wc.add_argument("--dry-run", action="store_true")
+    p_wc.add_argument("--json", action="store_true")
+    p_wc.set_defaults(func=_cmd_watch_check)
+
+    p_wstop = watch_sub.add_parser("stop", help="Stop a self-scheduling watcher chain.")
+    p_wstop.add_argument("watcher_id")
+    p_wstop.add_argument("--store", default=None)
+    p_wstop.add_argument("--dry-run", action="store_true")
+    p_wstop.add_argument("--json", action="store_true")
+    p_wstop.set_defaults(func=_cmd_watch_stop)
+
+    p_wls = watch_sub.add_parser("ls", help="List tracked watchers.")
+    p_wls.add_argument("--store", default=None)
+    p_wls.add_argument("--json", action="store_true")
+    p_wls.set_defaults(func=_cmd_watch_ls)
 
     # sb _batch (internal compute-node entrypoint)
     p_batch = sub.add_parser("_batch", help=argparse.SUPPRESS)

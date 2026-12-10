@@ -1,83 +1,33 @@
-# Checkpoint conversion
+# Checkpoint Conversion
 
-Spellbook launches Megatron-Bridge's native `AutoBridge` export pipeline. Model
-discovery, configuration mapping, weight mapping, loading, and Hugging Face export
-remain owned by Megatron-Bridge.
+Export Megatron-Core distributed checkpoints to Hugging Face format via Megatron-Bridge (`AutoBridge`) or `hfconverter`.
 
-## hfconverter
+## Spellbook v2: `bridge.export_hf`
 
-Use `HFConverterConfig` inside the model-owned conversion job:
+For hash-connected workflows, use [`spellbook.adapters.bridge.export_hf()`](../../spellbook/adapters/bridge.py) to link directly to an upstream training run hash (`<run_id>@5000` or `<run_id>@latest`):
 
 ```python
-from tools.conversion.hfconverter import HFConverterConfig, launch
+from spellbook import Resources, Vetnode
+from spellbook.adapters import bridge, lm_eval
 
-config = HFConverterConfig(
-    hfconverter_root="/path/to/hfconverter",
-    hfconverter_commit="<hfconverter-commit>",
-    megatron_root="/path/to/Megatron-LM",
-    megatron_commit="<megatron-commit>",
-    bridge_root="/path/to/Megatron-Bridge",
-    bridge_commit="<bridge-commit>",
-    checkpoint="/path/to/native/iter_0008500",
-    reference="/path/to/hf-reference",
-    output="/path/to/new-hf-export",
-    source_cache="/scratch/tmp/conversion-sources",
-    options=["--tp", "1", "--pp", "4", "--ep", "8", "--etp", "1"],
+export = bridge.export_hf(
+    "export-5k",
+    source="<train_hash>@5000",
+    hf_model="/capstor/hf/reference-model",
+    tp=1,
+    pp=1,
+    ep=4,
+    resources=Resources(nodes=1, gpus_per_node=4),
+    hooks=[Vetnode()],
 )
-launch(config)
+ev = lm_eval.evaluate("gsm8k-5k", tasks=["gsm8k"], model=export)
 ```
 
-All three commits are required and must exist in the local repositories.
-Spellbook creates detached worktrees in the source cache; it does not switch,
-reset or clean the original checkouts. A changed cached worktree is rejected.
-`render_command(config)` resolves those worktrees and returns the native
-`uv run --no-project python convert_checkpoint.py export ...` command.
+`export_hf` writes the exported HF checkpoint to `$SB_RUN_DIR/outputs/hf`, registers the `hf` artifact in `manifest.json`, and validates `tp * pp * ep <= nodes * gpus_per_node`. For automatic export + evaluation on every new checkpoint step, see [`examples/v2_eval_watcher.py`](../../examples/v2_eval_watcher.py) (`sb watch`).
 
-The caller supplies the container, Slurm resources and distributed rank variables.
-Mount the source cache and source repositories in that container. Native converter
-options, such as `--pipeline-layout`, `--max-shard-size-gib` and repeated
-`--model-override NAME=JSON`, go in `options`. The pipeline script controls staging
-and publication of the completed HF export.
+## Standalone Launchers (`tools.conversion.*`)
 
-## Megatron-Bridge launcher
+- **`tools.conversion.hfconverter` (`HFConverterConfig`):** Creates detached worktrees for pinned `hfconverter`, `Megatron-LM`, and `Megatron-Bridge` commits in a source cache (rejecting modified worktrees) and invokes `convert_checkpoint.py export ...`.
+- **`tools.conversion.megatron_bridge` (`BridgeExportConfig`):** Launches Megatron-Bridge's native NeMo Run pipeline (`scripts/conversion/convert.sh export --executor slurm --device gpu`) with pinned local `bridge_root` / `megatron_root` mounts. Inspect or submit with `uv run python -m tools.conversion.examples.megatron_bridge render|dry-run|submit`.
 
-Copy [`examples/megatron_bridge.py`](examples/megatron_bridge.py) into the
-repository that owns your checkpoint paths, then edit its `config`.
-
-```bash
-# Print the native Bridge command without running it.
-uv run python -m tools.conversion.examples.megatron_bridge render
-
-# Ask NeMo Run to render the complete Slurm submission without calling sbatch.
-uv run python -m tools.conversion.examples.megatron_bridge dry-run
-
-# Launch NeMo Run, which submits the distributed conversion with sbatch.
-uv run python -m tools.conversion.examples.megatron_bridge submit
-```
-
-The launcher selects reproducible local source checkouts:
-
-```python
-config = BridgeExportConfig(
-    bridge_root="/path/to/Megatron-Bridge",
-    bridge_commit="<tested-bridge-commit>",
-    # Optional: otherwise Bridge uses its bundled Megatron-LM submodule.
-    megatron_root="/path/to/Megatron-LM",
-    megatron_commit="<tested-megatron-commit>",
-    ...
-)
-```
-
-`bridge_root` is mounted automatically at `/opt/Megatron-Bridge`. When supplied,
-`megatron_root` is mounted over
-`/opt/Megatron-Bridge/3rdparty/Megatron-LM`. Both commits are checked before
-submission. The launcher does not clone or modify either checkout.
-
-The source checkpoint must contain a valid `run_config.yaml`, and its model must
-be registered with `AutoBridge`. The invariant
-`nodes * gpus_per_node == tp * pp * ep` is checked before launch.
-
-Use `BridgeExportConfig`, `render_command()`, and `launch()` directly when an
-experiment repository needs to compose the launcher in Python. `launch()` runs
-`scripts/conversion/convert.sh export --executor slurm --device gpu`; the native
-NeMo Run pipeline owns the generated sbatch script and submission.
+The source checkpoint must contain a valid `run_config.yaml` and a model registered with `AutoBridge`.
