@@ -201,3 +201,19 @@ def test_megatron_adapter_nsys_and_debugpy_preserve_semantic_hash(tmp_path: Path
     assert isinstance(shim, TorchDistShim)
     assert shim.nsys is not None and shim.nsys.nic_metrics is True
     assert shim.debugpy is not None and shim.debugpy.port == 5678
+
+    # W&B resume keeps semantic and exec hashes identical to plain.
+    with_wandb = megatron.train(
+        "tiny",
+        cfg,
+        resources=res,
+        wandb_project="apertus-smoke",
+        wandb_id="auto",
+    ).prepare(store)
+    assert with_wandb.hashes.semantic == plain.hashes.semantic
+    assert with_wandb.hashes.exec == plain.hashes.exec
+    assert with_wandb.job.env["WANDB_RUN_ID"] == f"sb-{with_wandb.run_id}"
+    assert with_wandb.job.env["WANDB_RESUME"] == "allow"
+    wb_script = (with_wandb.run_dir / "steps" / "train.sh").read_text()
+    assert "--wandb-project apertus-smoke" in wb_script
+    assert "--wandb-exp-name tiny" in wb_script

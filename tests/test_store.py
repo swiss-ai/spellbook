@@ -253,3 +253,47 @@ def test_skip_if_completed_and_cli_store_commands(
     tree_text = capsys.readouterr().out
     assert f"#{base_id} base" in tree_text
     assert f"#{var_id} lr3e4" in tree_text
+
+
+def test_wandb_resume_modes_and_hash_invariance(tmp_path: Path) -> None:
+    store = Store(tmp_path / "store")
+    edf = tmp_path / "edf.toml"
+    edf.write_text('image = "/capstor/img.sqsh"\n')
+
+    plain = Run(
+        name="train",
+        spec={"lr": 3e-4},
+        command=["python", "train.py"],
+        resources=Resources(env=edf),
+    ).prepare(store)
+
+    # Auto mode derives deterministic WANDB_RUN_ID from run hash with WANDB_RESUME=allow.
+    auto_run = Run(
+        name="train",
+        spec={"lr": 3e-4},
+        command=["python", "train.py"],
+        resources=Resources(env=edf),
+        wandb_project="apertus",
+        wandb_id="auto",
+    ).prepare(store)
+    assert auto_run.hashes == plain.hashes
+    assert auto_run.job.env["WANDB_PROJECT"] == "apertus"
+    assert auto_run.job.env["WANDB_RUN_ID"] == f"sb-{auto_run.run_id}"
+    assert auto_run.job.env["WANDB_RESUME"] == "allow"
+    assert auto_run.manifest["wandb"]["run_id"] == f"sb-{auto_run.run_id}"
+
+    # Explicit wandb_id sets WANDB_RESUME=must without altering hashes.
+    explicit_run = Run(
+        name="train",
+        spec={"lr": 3e-4},
+        command=["python", "train.py"],
+        resources=Resources(env=edf),
+        wandb_project="apertus",
+        wandb_id="existing-xyz",
+    ).prepare(store)
+    assert explicit_run.hashes == plain.hashes
+    assert explicit_run.job.env["WANDB_RUN_ID"] == "existing-xyz"
+    assert explicit_run.job.env["WANDB_RESUME"] == "must"
+    launch = explicit_run.launch_path.read_text()
+    assert "export WANDB_RUN_ID=existing-xyz" in launch
+    assert "export WANDB_RESUME=must" in launch

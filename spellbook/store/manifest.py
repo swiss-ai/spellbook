@@ -259,6 +259,9 @@ class Run:
     track_status: bool = True
     mount_inputs_ro: bool = False
     artifacts: dict[str, str] = dataclasses.field(default_factory=dict)
+    wandb_project: str | None = None
+    wandb_id: str | None = None
+    wandb_resume: str | None = None
 
     def __post_init__(self) -> None:
         shorthand_present = any(
@@ -331,6 +334,9 @@ class Run:
             "track_status": overrides.pop("track_status", self.track_status),
             "mount_inputs_ro": overrides.pop("mount_inputs_ro", self.mount_inputs_ro),
             "artifacts": overrides.pop("artifacts", dict(self.artifacts)),
+            "wandb_project": overrides.pop("wandb_project", self.wandb_project),
+            "wandb_id": overrides.pop("wandb_id", self.wandb_id),
+            "wandb_resume": overrides.pop("wandb_resume", self.wandb_resume),
         }
         kwargs.update(overrides)
         return Run(**kwargs)
@@ -434,12 +440,35 @@ class Run:
                     patched_steps.append(s)
             job_steps = build_steps + patched_steps
 
+        job_env = dict(self.env)
+        wandb_meta: dict[str, str] = {}
+        if self.wandb_project:
+            job_env["WANDB_PROJECT"] = self.wandb_project
+            wandb_meta["project"] = self.wandb_project
+        if self.wandb_id == "auto" or (self.wandb_id is None and self.wandb_resume == "allow"):
+            resolved_wandb_id = f"sb-{run_id}"
+            resolved_resume = self.wandb_resume or "allow"
+            job_env["WANDB_RUN_ID"] = resolved_wandb_id
+            job_env["WANDB_RESUME"] = resolved_resume
+            job_env.setdefault("WANDB_NAME", f"{self.name}-{run_id}")
+            wandb_meta["run_id"] = resolved_wandb_id
+            wandb_meta["resume"] = resolved_resume
+        elif self.wandb_id:
+            resolved_resume = self.wandb_resume or "must"
+            job_env["WANDB_RUN_ID"] = self.wandb_id
+            job_env["WANDB_RESUME"] = resolved_resume
+            wandb_meta["run_id"] = self.wandb_id
+            wandb_meta["resume"] = resolved_resume
+        elif self.wandb_resume:
+            job_env["WANDB_RESUME"] = self.wandb_resume
+            wandb_meta["resume"] = self.wandb_resume
+
         job_resources = dataclasses.replace(self.resources, extra_mounts=extra_mounts)
         job = Job(
             name=f"{self.name}-{run_id}",
             steps=job_steps,
             resources=job_resources,
-            env=dict(self.env),
+            env=job_env,
             hooks=hooks,
             inputs=input_paths,
             run_dir=run_dir,
@@ -493,6 +522,8 @@ class Run:
             "created_at": _now_iso(),
             "jobs": existing_jobs,
         }
+        if wandb_meta:
+            manifest["wandb"] = wandb_meta
         manifest_path = active_store.write_manifest(run_dir, manifest)
 
         return PreparedRun(

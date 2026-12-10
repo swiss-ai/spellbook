@@ -64,11 +64,24 @@ _EXEC_KEYS = frozenset(
     }
 )
 
+# Logging/observability metadata excluded from semantic and exec hashes.
+_LOGGING_KEYS = frozenset(
+    {
+        "wandb_project",
+        "wandb_exp_name",
+        "wandb_id",
+        "wandb_save_dir",
+        "tensorboard_dir",
+    }
+)
+
 
 def _split_spec_and_exec(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     spec: dict[str, Any] = {}
     exec_spec: dict[str, Any] = {}
     for k, v in config.items():
+        if k in _LOGGING_KEYS:
+            continue
         if k in _EXEC_KEYS:
             exec_spec[k] = v
         else:
@@ -93,12 +106,20 @@ def train(
     tmp_cache: bool = False,
     nsys: NsysProfile | None = None,
     debugpy: Debugpy | None = None,
+    wandb_project: str | None = None,
+    wandb_id: str | None = None,
+    wandb_resume: str | None = None,
     strictness: Strictness = "exec",
 ) -> Run:
     """Compile a Megatron-LM config dict into a tracked, hash-connected Layer 2 ``Run``."""
     cfg = dict(config)
     if data_path is not None:
         cfg["data_path"] = data_path
+    resolved_wandb_project = wandb_project or cfg.get("wandb_project")
+    resolved_wandb_id = wandb_id or cfg.get("wandb_id")
+    if resolved_wandb_project:
+        cfg.setdefault("wandb_project", resolved_wandb_project)
+        cfg.setdefault("wandb_exp_name", name)
     if nsys is not None:
         cfg.setdefault("profile", True)
         if nsys.ranks is not None:
@@ -152,4 +173,7 @@ def train(
         inputs=inputs,
         strictness=strictness,
         artifacts=artifacts,
+        wandb_project=str(resolved_wandb_project) if resolved_wandb_project else None,
+        wandb_id=str(resolved_wandb_id) if resolved_wandb_id else None,
+        wandb_resume=wandb_resume,
     )
