@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import json
 import os
 import re
@@ -24,6 +23,7 @@ from spellbook.schema import (
     migrate_job,
     migrate_manifest,
     now_iso,
+    sha256_file,
     stamp_schema,
 )
 from spellbook.store.cache import CacheState, find_cached_state
@@ -47,8 +47,7 @@ def snapshot_source_file(source_file: Path, dest_dir: Path) -> dict[str, Any]:
     dest_dir.mkdir(parents=True, exist_ok=True)
     snapshot_path = dest_dir / resolved.name
     shutil.copy2(resolved, snapshot_path)
-    with resolved.open("rb") as fh:
-        digest = hashlib.file_digest(fh, "sha256").hexdigest()
+    digest = sha256_file(resolved)
 
     meta: dict[str, Any] = {
         "original_path": str(resolved),

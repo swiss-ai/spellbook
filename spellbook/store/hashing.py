@@ -11,6 +11,7 @@ from typing import Any, Literal
 from spellbook.runner.edf import resolve_edf_input
 from spellbook.runner.overlays import MaterializedOverlay
 from spellbook.runner.step import Step, encode_symbol
+from spellbook.schema import sha256_file
 
 Strictness = Literal["semantic", "exec", "full"]
 
@@ -55,11 +56,6 @@ def canonical_json(value: Any) -> str:
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    with path.open("rb") as fh:
-        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 @dataclasses.dataclass(frozen=True)

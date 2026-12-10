@@ -13,6 +13,7 @@ import copy
 import dataclasses
 import datetime
 import functools
+import hashlib
 import importlib.metadata
 import json
 import subprocess
@@ -49,6 +50,12 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 def now_iso() -> str:
     """Return the current local timestamp formatted as ISO-8601 seconds."""
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def sha256_file(path: Path) -> str:
+    """Return the SHA-256 hex digest of ``path`` using stdlib ``hashlib.file_digest``."""
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def _json_value(value: Any) -> Any:

@@ -8,7 +8,6 @@ into ``full_hash``. Mounted read-only (``:ro``) over ``/opt/<pkg>`` in the EDF.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import os
 import shutil
 import subprocess
@@ -18,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from spellbook.runner.slurm import default_scratch_tmp
+from spellbook.schema import sha256_file
 
 _GIT_ENV_DEFAULTS = {
     "GIT_AUTHOR_NAME": "Spellbook Overlay",
@@ -33,11 +33,6 @@ _GIT_ENV_DEFAULTS = {
     "GIT_CONFIG_KEY_2": "index.threads",
     "GIT_CONFIG_VALUE_2": "1",
 }
-
-
-def _sha256_file(path: Path) -> str:
-    with path.open("rb") as fh:
-        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def _run_git(args: list[str], *, cwd: Path | None = None) -> str:
@@ -180,7 +175,7 @@ class SourceOverlay:
             if not p.is_file():
                 raise FileNotFoundError(f"Overlay patch file not found: {p}")
             patch_paths.append(p)
-            patch_hashes[p.name] = _sha256_file(p)
+            patch_hashes[p.name] = sha256_file(p)
 
         staging_parent = Path(tempfile.mkdtemp(prefix=f".staging-{self.name}-", dir=str(root)))
         stage = staging_parent / "tree"
