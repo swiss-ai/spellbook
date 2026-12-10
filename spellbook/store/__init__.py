@@ -1,5 +1,11 @@
 """Layer 2 opt-in experiment store, 3-level hashing, and lineage queries."""
 
+from spellbook.store.cache import (
+    CacheState,
+    detect_checkpoint_step,
+    evaluate_manifest_cache,
+    find_cached_state,
+)
 from spellbook.store.dag import build_dag, format_html, format_mermaid
 from spellbook.store.hashing import HashSet, Strictness, canonicalize, compute_hashes
 from spellbook.store.manifest import (
@@ -29,6 +35,7 @@ from spellbook.store.watcher import (
 )
 
 __all__ = [
+    "CacheState",
     "HashSet",
     "PreparedRun",
     "ResolvedRef",
@@ -39,8 +46,11 @@ __all__ = [
     "canonicalize",
     "compute_hashes",
     "default_store_root",
+    "detect_checkpoint_step",
     "detect_latest_step",
     "diff_runs",
+    "evaluate_manifest_cache",
+    "find_cached_state",
     "format_diff",
     "format_html",
     "format_mermaid",

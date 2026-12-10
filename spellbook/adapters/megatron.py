@@ -113,6 +113,7 @@ def train(
     wandb_project: str | None = None,
     wandb_id: str | None = None,
     wandb_resume: str | None = None,
+    auto_resume: bool = True,
     strictness: Strictness = "exec",
 ) -> Run:
     """Compile a Megatron-LM config dict into a tracked, hash-connected Layer 2 ``Run``."""
@@ -137,18 +138,40 @@ def train(
         cli_args.extend(str(a) for a in extra_args)
 
     inputs: dict[str, str | Run] = {}
-    load_snippet = ""
     if init_from is not None:
         inputs["model"] = init_from
-        load_snippet = ' --load "$SB_INPUT_MODEL"'
 
     # Use inline rank script so $SB_RUN_DIR, $SB_INPUT_MODEL, and optional $SB_DEBUGPY_ARGS expand cleanly.
     megatron_root = str(Path(entrypoint).parent)
     quoted_rest = shlex.join([entrypoint, *cli_args])
+    if auto_resume:
+        load_block = (
+            "LOAD_ARGS=()\n"
+            'if [[ -f "$SB_RUN_DIR/outputs/checkpoints/latest_checkpointed_iteration.txt" ]]; then\n'
+            '    LOAD_ARGS=(--load "$SB_RUN_DIR/outputs/checkpoints")\n'
+            'elif [[ -n "${SB_INPUT_MODEL:-}" ]]; then\n'
+            '    LOAD_ARGS=(--load "$SB_INPUT_MODEL")\n'
+            "fi\n"
+        )
+        load_suffix = ' "${LOAD_ARGS[@]}"'
+    else:
+        load_block = ""
+        load_suffix = ' --load "$SB_INPUT_MODEL"' if init_from is not None else ""
+
     bash_body = (
         f'export PYTHONPATH={shlex.quote(megatron_root)}:"${{PYTHONPATH:-}}"\n'
+        f"{load_block}"
         f"exec python3 ${{SB_DEBUGPY_ARGS:-}} {quoted_rest} "
-        f'--save "$SB_RUN_DIR/outputs/checkpoints"{load_snippet}\n'
+        f'--save "$SB_RUN_DIR/outputs/checkpoints"{load_suffix}\n'
+    )
+
+    raw_train_iters = cfg.get("train_iters")
+    cache_target_step = (
+        int(raw_train_iters)
+        if isinstance(raw_train_iters, int)
+        and not isinstance(raw_train_iters, bool)
+        and raw_train_iters > 0
+        else None
     )
 
     run_env = {"CUDA_DEVICE_MAX_CONNECTIONS": "1"}
@@ -186,4 +209,5 @@ def train(
         wandb_project=str(resolved_wandb_project) if resolved_wandb_project else None,
         wandb_id=str(resolved_wandb_id) if resolved_wandb_id else None,
         wandb_resume=wandb_resume,
+        cache_target_step=cache_target_step,
     )

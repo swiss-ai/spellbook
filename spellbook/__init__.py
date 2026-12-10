@@ -28,6 +28,7 @@ from spellbook.schema import (
     migrate_watcher_state,
 )
 from spellbook.store import (
+    CacheState,
     HashSet,
     PreparedRun,
     ResolvedRef,
@@ -50,6 +51,7 @@ __all__ = [
     "WATCHER_SCHEMA_VERSION",
     "AutoRequeue",
     "BatchContext",
+    "CacheState",
     "Debugpy",
     "FileReady",
     "HashSet",

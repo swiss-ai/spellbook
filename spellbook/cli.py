@@ -287,7 +287,7 @@ def _cmd_submit(args: argparse.Namespace) -> int:
         res = run.submit(
             store,
             dry_run=args.dry_run,
-            skip_if_completed=args.skip_done,
+            force=args.force,
             after=args.after or None,
         )
         results.append(res)
@@ -297,11 +297,25 @@ def _cmd_submit(args: argparse.Namespace) -> int:
     else:
         for res in results:
             if res.get("skipped"):
-                print(f"[skip] #{res['id']} {res['name']} (already completed)")
+                tag = "active" if res.get("active") else "cached"
+                print(
+                    f"[{tag}] #{res['id']} {res['name']} "
+                    f"({res.get('reason', 'already completed')}; dir={res.get('run_dir')})"
+                )
             elif res.get("dry_run"):
-                print(f"[dry-run] #{res['id']} {res['name']} -> {res['launch_script']}")
+                extra = (
+                    f" (resuming from step {res['resuming_from_step']})"
+                    if res.get("resuming_from_step") is not None
+                    else ""
+                )
+                print(f"[dry-run] #{res['id']} {res['name']} -> {res['launch_script']}{extra}")
             else:
-                print(f"[submitted] #{res['id']} {res['name']} slurm={res['job_id']}")
+                extra = (
+                    f" (resuming from step {res['resuming_from_step']})"
+                    if res.get("resuming_from_step") is not None
+                    else ""
+                )
+                print(f"[submitted] #{res['id']} {res['name']} slurm={res['job_id']}{extra}")
     return 0
 
 
@@ -564,7 +578,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_submit.add_argument("--store", default=None, help="Override store root directory.")
     p_submit.add_argument("--dry-run", action="store_true", help="Prepare & render without sbatch.")
     p_submit.add_argument(
-        "--skip-done", action="store_true", help="Skip runs whose hash is already COMPLETED."
+        "--force",
+        action="store_true",
+        help="Bypass the hash cache and submit even if already completed or active.",
+    )
+    p_submit.add_argument(
+        "--skip-done",
+        action="store_true",
+        help="Deprecated compatibility flag (completed/active runs are now cached by default; use --force to bypass).",
     )
     p_submit.add_argument(
         "--after",

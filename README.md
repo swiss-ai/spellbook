@@ -61,7 +61,9 @@ Runnable examples live in [`examples/`](examples/README.md):
 uv run sb submit examples/v2_quickstart.py --dry-run
 
 # Submit Megatron-LM (uses swiss-ai/Megatron-LM-MoE@main via SourceOverlay)
+# Completed/active hashes are cached automatically; pass --force to bypass cache
 uv run sb submit examples/v2_quickstart.py --only tiny-base
+uv run sb submit examples/v2_quickstart.py --only tiny-base --force
 
 # Submit NeMo-RL GRPO (uses Alps7 NeMo-RL image + RayShim GH200 NUMA affinity)
 uv run sb submit examples/v2_nemorl_quickstart.py --only nemorl-smoke
@@ -127,6 +129,7 @@ See [`containers/README.md`](containers/README.md) for EDF merging, cache hygien
   - `TorchDistShim`: pure Slurm one-task-per-GPU (no `torchrun`), `numactl --cpunodebind/--membind`, per-rank `/tmp` JIT caches, plus opt-in `NsysProfile` and `Debugpy`.
   - `RayShim`: single-`srun` Alps GH200 Ray cluster, `nvidia-smi topo -m` GPU→CPU NUMA affinity map (`NRL_GPU_CPU_AFFINITY_FILE`), `numactl --membind=0-3`, clean `SLURM_*`/`PMIX*` env stripping, and clean Ray teardown.
 - **3-level hashing, lineage & DAG visualization (`sb dag`):** Every `Run` computes `semantic`, `exec`, and `full` hashes (`strictness="semantic" | "exec" | "full"`). Downstream runs link upstream outputs via `inputs={"model": "<hash>@5000"}` or `inputs={"model": upstream_run}`. Visualize converging multi-input DAGs as Mermaid (`sb dag`) or a self-contained interactive HTML viewer (`sb dag --format html --out dag.html`) with pan/zoom, search/status filtering, node inspector, and two-node semantic/exec/env diff.
+- **Hash caching & checkpoint auto-resume:** `sb submit` / `Run.submit()` checks the store by hash (across renamed runs) before submitting, verifies real outputs on disk (`outputs/hf/config.json`, `outputs/eval_results/`, or checkpoint step `>= train_iters`), and skips hashes that are already completed or actively queued/running in Slurm (pass `--force` / `force=True` to bypass). `megatron.train(..., auto_resume=True)` automatically resumes from `$SB_RUN_DIR/outputs/checkpoints` when `latest_checkpointed_iteration.txt` exists (falling back to `init_from`).
 - **Content-addressed `SourceOverlay`:** Mount local checkouts or remote `repo`+`ref` snapshots read-only with ordered `.patch` files (`fail-fast` on the login node before `sbatch`).
 - **Hash-keyed W&B resume:** Set `wandb_project=...` and `wandb_id="auto"` to derive deterministic `sb-<run_id>` with `WANDB_RESUME=allow` (or an explicit ID with `WANDB_RESUME=must`).
 - **Versioned durable IR & replay (`sb rerun <hash>`):** `manifest.json`, `job.json`, and watcher `state.json` stamp `schema_version`, `spellbook_version`, and git provenance, with read-side migrators (`v0 → v1 → ...`) and forward-version guards. Built-in hooks serialize by stable logical `kind` (`manifest_tracker`, `auto_requeue`, `vetnode`) instead of internal class paths, `sb submit` snapshots the originating `.py` script into `$SB_RUN_DIR/source/`, and `sb rerun <hash>` replays any historical run directly from its versioned IR (preserving the frozen `environment.toml` while allowing `--account`/`--partition`/`--time`/`--pass-env` overrides).

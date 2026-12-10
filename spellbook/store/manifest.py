@@ -26,6 +26,7 @@ from spellbook.schema import (
     migrate_manifest,
     stamp_schema,
 )
+from spellbook.store.cache import CacheState, find_cached_state
 from spellbook.store.hashing import (
     HashSet,
     Strictness,
@@ -329,6 +330,8 @@ class Run:
     wandb_id: str | None = None
     wandb_resume: str | None = None
     source_file: str | Path | None = None
+    cache_paths: list[str] = dataclasses.field(default_factory=list)
+    cache_target_step: int | None = None
 
     def __post_init__(self) -> None:
         shorthand_present = any(
@@ -405,6 +408,8 @@ class Run:
             "wandb_id": overrides.pop("wandb_id", self.wandb_id),
             "wandb_resume": overrides.pop("wandb_resume", self.wandb_resume),
             "source_file": overrides.pop("source_file", self.source_file),
+            "cache_paths": overrides.pop("cache_paths", list(self.cache_paths)),
+            "cache_target_step": overrides.pop("cache_target_step", self.cache_target_step),
         }
         kwargs.update(overrides)
         return Run(**kwargs)
@@ -417,16 +422,23 @@ class Run:
         resolved = store.try_resolve_ref(self.parent)
         return resolved.run_id if resolved is not None else self.parent.lstrip("#")
 
-    def prepare(self, store: Store | None = None) -> PreparedRun:
-        """Materialize overlays, resolve hash inputs, compute 3-level hashes, and render Job."""
-        active_store = store or Store()
+    def _resolve_identity(
+        self, active_store: Store
+    ) -> tuple[
+        list[MaterializedOverlay],
+        str | None,
+        dict[str, str],
+        dict[str, str],
+        list[str],
+        dict[str, Any],
+        HashSet,
+        str,
+    ]:
+        """Materialize overlays, resolve inputs/parent, and compute 3-level hashes without writing run_dir."""
         active_store.ensure_dirs()
         assert self.steps is not None
 
-        # 1. Materialize SourceOverlays on the login node (fail fast on patch conflicts!).
         materialized_overlays = [ov.materialize(active_store.sources_dir) for ov in self.overlays]
-
-        # 2. Resolve parent and input references.
         parent_id = self._resolve_parent_id(active_store)
         input_refs: dict[str, str] = {}
         input_paths: dict[str, str] = {}
@@ -436,7 +448,7 @@ class Run:
             if isinstance(raw_val, Run):
                 upstream = raw_val.prepare(active_store)
                 input_refs[key] = upstream.run_id
-                resolved_path = str(upstream.run_dir / "outputs" / "checkpoints")
+                resolved_path = str(active_store.resolve_ref(upstream.run_id).path)
                 input_paths[key] = resolved_path
             else:
                 resolved = active_store.try_resolve_ref(str(raw_val))
@@ -456,7 +468,6 @@ class Run:
             if ov.ro_mount not in extra_mounts:
                 extra_mounts.append(ov.ro_mount)
 
-        # 3. Compute 3-level hashes.
         edf_fp = fingerprint_edf(self.resources.env)
         hashes = compute_hashes(
             kind=self.kind,
@@ -470,6 +481,51 @@ class Run:
             overlays=materialized_overlays,
         )
         run_id = hashes.for_strictness(self.strictness)
+        return (
+            materialized_overlays,
+            parent_id,
+            input_refs,
+            input_paths,
+            extra_mounts,
+            edf_fp,
+            hashes,
+            run_id,
+        )
+
+    def check_cache(
+        self,
+        store: Store | None = None,
+        *,
+        check_slurm: bool = True,
+    ) -> tuple[CacheState, HashSet]:
+        """Check whether an equivalent run hash is already completed, active, or resumable."""
+        active_store = store or Store()
+        _, _, _, _, _, _, hashes, run_id = self._resolve_identity(active_store)
+        state = find_cached_state(
+            active_store,
+            run_id=run_id,
+            hashes=hashes,
+            strictness=self.strictness,
+            expected_paths=self.cache_paths,
+            target_step=self.cache_target_step,
+            check_slurm=check_slurm,
+        )
+        return state, hashes
+
+    def prepare(self, store: Store | None = None) -> PreparedRun:
+        """Materialize overlays, resolve hash inputs, compute 3-level hashes, and render Job."""
+        active_store = store or Store()
+        assert self.steps is not None
+        (
+            materialized_overlays,
+            parent_id,
+            input_refs,
+            input_paths,
+            extra_mounts,
+            edf_fp,
+            hashes,
+            run_id,
+        ) = self._resolve_identity(active_store)
         run_dir = active_store.run_dir_for(run_id, self.name)
         outputs_dir = run_dir / "outputs"
         checkpoints_dir = outputs_dir / "checkpoints"
@@ -607,6 +663,11 @@ class Run:
             manifest["wandb"] = wandb_meta
         if source_meta is not None:
             manifest["source"] = source_meta
+        if self.cache_paths or self.cache_target_step is not None:
+            manifest["cache"] = {
+                "paths": list(self.cache_paths),
+                "target_step": self.cache_target_step,
+            }
         manifest = stamp_schema(manifest, version=MANIFEST_SCHEMA_VERSION)
         manifest_path = active_store.write_manifest(run_dir, manifest)
 
@@ -627,22 +688,39 @@ class Run:
         store: Store | None = None,
         *,
         dry_run: bool = False,
-        skip_if_completed: bool = False,
+        force: bool = False,
+        skip_if_completed: bool | None = None,
+        skip_if_active: bool = True,
         after: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Prepare and submit the run, optionally skipping completed hashes or chaining ``--after``."""
+        """Prepare and submit the run, hitting the hash cache by default unless ``force=True``."""
         active_store = store or Store()
-        prepared = self.prepare(active_store)
+        use_cache = (not force) if skip_if_completed is None else (skip_if_completed and not force)
 
-        if skip_if_completed and prepared.manifest.get("status") == "COMPLETED":
-            return {
-                "skipped": True,
-                "reason": "already_completed",
-                "id": prepared.run_id,
-                "name": self.name,
-                "hashes": prepared.hashes.to_dict(),
-                "run_dir": str(prepared.run_dir),
-            }
+        resuming_step: int | None = None
+        if use_cache:
+            cache_state, hashes = self.check_cache(active_store)
+            if cache_state.state == "completed" or (
+                skip_if_active and cache_state.state == "active"
+            ):
+                return {
+                    "skipped": True,
+                    "cached": cache_state.state == "completed",
+                    "active": cache_state.state == "active",
+                    "state": cache_state.state,
+                    "reason": cache_state.reason,
+                    "id": cache_state.run_id,
+                    "name": self.name,
+                    "cached_name": cache_state.name,
+                    "hashes": hashes.to_dict(),
+                    "run_dir": str(cache_state.run_dir),
+                    "latest_step": cache_state.latest_step,
+                    "active_slurm_id": cache_state.active_slurm_id,
+                }
+            if cache_state.state == "partial":
+                resuming_step = cache_state.latest_step
+
+        prepared = self.prepare(active_store)
 
         after_job_ids: list[str] = []
         for ref in after or []:
@@ -663,6 +741,8 @@ class Run:
         result["strictness"] = self.strictness
         result["parent"] = prepared.manifest["parent"]
         result["input_refs"] = prepared.manifest["input_refs"]
+        if resuming_step is not None:
+            result["resuming_from_step"] = resuming_step
 
         if not dry_run and "job_id" in result:
             manifest = dict(prepared.manifest)

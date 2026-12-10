@@ -126,4 +126,5 @@ def evaluate(
         inputs=inputs,
         strictness=strictness,
         artifacts={"eval_results": "eval_results"},
+        cache_paths=["outputs/eval_results"],
     )

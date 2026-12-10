@@ -312,6 +312,7 @@ def export_hf(
         strictness=strictness,
         mount_inputs_ro=True,
         artifacts={"hf": "hf"},
+        cache_paths=["outputs/hf/config.json"],
     )
 
 
@@ -463,4 +464,5 @@ def import_hf(
         strictness=strictness,
         mount_inputs_ro=is_local_ref,
         artifacts={"megatron": "megatron"},
+        cache_paths=["outputs/megatron"],
     )
