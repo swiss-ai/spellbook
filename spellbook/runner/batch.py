@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -19,7 +20,7 @@ from typing import Any
 
 from spellbook.runner.edf import build_cache_env
 from spellbook.runner.slurm import Job, build_clean_host_env, build_srun_command
-from spellbook.runner.step import HttpReady, ReadyCheck, Step, load_symbol
+from spellbook.runner.step import FileReady, HttpReady, ReadyCheck, Step, TcpReady, load_symbol
 from spellbook.schema import JOB_SCHEMA_VERSION, check_schema_version
 
 
@@ -41,6 +42,16 @@ def _resolve_allocated_nodes() -> list[str]:
 
 
 def _probe_once(check: ReadyCheck, *, host: str, run_dir: Path) -> bool:
+    if isinstance(check, FileReady):
+        target = Path(check.path.format(run_dir=str(run_dir)))
+        return target.is_file() and target.stat().st_size > 0
+    if isinstance(check, TcpReady):
+        target_host = check.host or host
+        try:
+            with socket.create_connection((target_host, check.port), timeout=2.0):
+                return True
+        except OSError:
+            return False
     if isinstance(check, HttpReady):
         url = check.url
         if url.startswith(":"):

@@ -11,11 +11,13 @@ import pytest
 
 from spellbook.cli import main as cli_main
 from spellbook.runner import (
+    FileReady,
     HttpReady,
     Job,
     ManifestTracker,
     Resources,
     Step,
+    TcpReady,
     run_batch,
 )
 
@@ -274,3 +276,65 @@ def test_cli_run_dry_run_json(
     assert "--mpi=pmix" in out["command"]
     assert "--network=disable_rdzv_get" in out["command"]
     assert out["command"][-2:] == ["pytest", "-q"]
+
+
+def test_file_ready_and_tcp_ready_probes_and_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    from spellbook.runner.step import ready_from_dict
+
+    for check in (
+        FileReady("{run_dir}/ready.txt", timeout=30.0, interval=0.1),
+        TcpReady(port=9090, host="127.0.0.1", timeout=30.0, interval=0.1),
+    ):
+        assert ready_from_dict(check.to_dict()) == check
+
+    monkeypatch.delenv("SLURM_NODELIST", raising=False)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    done_marker = tmp_path / "both_ok.txt"
+    job = Job(
+        name="file-tcp-ready",
+        steps=[
+            Step(
+                "file-svc",
+                host=True,
+                python=(
+                    "import os, time\n"
+                    "from pathlib import Path\n"
+                    "time.sleep(0.05)\n"
+                    "(Path(os.environ['SB_RUN_DIR']) / 'ready.txt').write_text('ok')\n"
+                    "time.sleep(30)\n"
+                ),
+                ready=FileReady("{run_dir}/ready.txt", timeout=10.0, interval=0.05),
+            ),
+            Step(
+                "tcp-svc",
+                host=True,
+                python=(
+                    "import socket, time\n"
+                    "s = socket.socket()\n"
+                    "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                    f"s.bind(('127.0.0.1', {port}))\n"
+                    "s.listen(4)\n"
+                    "time.sleep(30)\n"
+                ),
+                ready=TcpReady(port=port, host="127.0.0.1", timeout=10.0, interval=0.05),
+            ),
+            Step(
+                "client",
+                host=True,
+                wait_for=["file-svc", "tcp-svc"],
+                python=f"from pathlib import Path; Path({str(done_marker)!r}).write_text('ok')",
+            ),
+        ],
+        resources=Resources(env=None),
+    )
+    run_dir = tmp_path / "run-file-tcp"
+    job.render(run_dir=run_dir)
+    assert run_batch(run_dir / "job.json") == 0
+    assert done_marker.read_text() == "ok"

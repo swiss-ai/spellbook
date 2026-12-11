@@ -28,16 +28,48 @@ class HttpReady:
         return dc_to_dict(self, kind="http")
 
 
-ReadyCheck = HttpReady
+@dataclasses.dataclass(frozen=True)
+class TcpReady:
+    """Poll a TCP host:port until a connection succeeds."""
+
+    port: int
+    host: str | None = None
+    timeout: float = 300.0
+    interval: float = 1.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return dc_to_dict(self, kind="tcp")
+
+
+@dataclasses.dataclass(frozen=True)
+class FileReady:
+    """Poll until a non-empty file exists (supports ``{run_dir}`` placeholder)."""
+
+    path: str
+    timeout: float = 300.0
+    interval: float = 1.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return dc_to_dict(self, kind="file")
+
+
+ReadyCheck = HttpReady | TcpReady | FileReady
+
+_READY_TYPES: dict[str, type[HttpReady | TcpReady | FileReady]] = {
+    "http": HttpReady,
+    "tcp": TcpReady,
+    "file": FileReady,
+}
 
 
 def ready_from_dict(data: dict[str, Any] | None) -> ReadyCheck | None:
     if data is None:
         return None
     kind = data.get("kind")
-    if kind != "http":
+    cls = _READY_TYPES.get(str(kind))
+    if cls is None:
         raise ValueError(f"Unknown ready check kind: {kind!r}")
-    return dc_from_dict(HttpReady, data)
+    return dc_from_dict(cls, data)
 
 
 def encode_symbol(obj: Any) -> str:

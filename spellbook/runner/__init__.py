@@ -26,7 +26,7 @@ from spellbook.runner.slurm import (
     default_scratch_tmp,
     run_ephemeral,
 )
-from spellbook.runner.step import HttpReady, ReadyCheck, Step
+from spellbook.runner.step import FileReady, HttpReady, ReadyCheck, Step, TcpReady
 
 __all__ = [
     "DEFAULT_EDF",
@@ -38,6 +38,7 @@ __all__ = [
     "AutoRequeue",
     "BatchContext",
     "Debugpy",
+    "FileReady",
     "Hook",
     "HttpReady",
     "JitCacheMode",
@@ -51,6 +52,7 @@ __all__ = [
     "Resources",
     "SourceOverlay",
     "Step",
+    "TcpReady",
     "TorchDistShim",
     "Vetnode",
     "build_cache_env",

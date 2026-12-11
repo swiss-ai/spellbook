@@ -120,7 +120,7 @@ See [`containers/README.md`](containers/README.md) for EDF merging, cache hygien
 
 ## Key Runner & Store Features
 
-- **Unified `Step`:** One dataclass handles container `srun` commands, inline `bash`/`python`, external scripts, and `host=True` compute-node bash or Python callables (`fn=my_fn`). Multi-step jobs support `wait_for`, `HttpReady` readiness probes, `share_node=True` (`--overlap --exact`), and automatic service teardown when finite steps finish.
+- **Unified `Step`:** One dataclass handles container `srun` commands, inline `bash`/`python`, external scripts, and `host=True` compute-node bash or Python callables (`fn=my_fn`). Multi-step jobs support `wait_for`, readiness probes (`HttpReady`, `TcpReady`, `FileReady`), `share_node=True` (`--overlap --exact`), and automatic service teardown when finite steps finish.
 - **Flat vs orchestrated launch:** Single-step jobs with no hooks render a plain `launch.sh` (`exec srun ...` or `exec bash ...`). Hooked or multi-step jobs run through `sb _batch` on the compute host node.
 - **Composable `Hook`s:** `ManifestTracker` (atomic `manifest.json` updates), `AutoRequeue` (`--signal=B:USR1` + `--requeue`), and `Vetnode` (GPU health pre-check). Write custom hooks by subclassing `Hook`.
 - **Opt-in stdlib rank shims:**
