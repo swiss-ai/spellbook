@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,14 @@ from typing import Any
 from spellbook.runner.batch import run_batch
 from spellbook.runner.edf import DEFAULT_EDF, JitCacheMode
 from spellbook.runner.overlays import parse_overlay_spec
-from spellbook.runner.slurm import Resources, run_ephemeral
+from spellbook.runner.slurm import (
+    Resources,
+    alloc_list,
+    alloc_start,
+    alloc_stop,
+    build_srun_command,
+    run_ephemeral,
+)
 from spellbook.schema import SchemaVersionError
 from spellbook.store.dag import build_dag, format_ascii_tree, format_html, format_mermaid
 from spellbook.store.manifest import Run, Store, rerun_run
@@ -59,6 +67,44 @@ def _add_slurm_flags(parser: argparse.ArgumentParser, *, default_time: str | Non
     parser.add_argument("--reservation", default=None)
 
 
+def _add_resource_flags(parser: argparse.ArgumentParser, *, default_time: str = "01:00:00") -> None:
+    _add_slurm_flags(parser, default_time=default_time)
+    parser.add_argument("--nodes", type=int, default=1)
+    parser.add_argument("--gpus", "--gpus-per-node", dest="gpus", type=int, default=4)
+    parser.add_argument("--ranks-per-node", type=int, default=None)
+    parser.add_argument("--cpus-per-task", type=int, default=None)
+    parser.add_argument("--exclude", default=None)
+    parser.add_argument("--no-exclusive", action="store_true")
+    parser.add_argument("--env", default=DEFAULT_EDF, help="EDF .toml, alias, or image URI.")
+    parser.add_argument("--no-container", action="store_true")
+    parser.add_argument("--mount", action="append", default=[])
+    parser.add_argument("--jit-cache", choices=("ritom", "tmp"), default="ritom")
+    _add_env_flags(parser)
+
+
+def _resources_from_args(args: argparse.Namespace, *, mounts: list[str] | None = None) -> Resources:
+    jit_cache: JitCacheMode = args.jit_cache
+    return Resources(
+        account=args.account,
+        partition=args.partition,
+        nodes=args.nodes,
+        gpus_per_node=args.gpus,
+        ranks_per_node=args.ranks_per_node,
+        cpus_per_task=args.cpus_per_task,
+        time=args.time,
+        exclusive=not args.no_exclusive,
+        qos=args.qos,
+        reservation=args.reservation,
+        exclude=args.exclude,
+        env=None if args.no_container else args.env,
+        extra_mounts=list(mounts if mounts is not None else args.mount),
+        jit_cache=jit_cache,
+        env_allowlist=_parse_allowlist(args.env_allowlist),
+        pass_env=list(args.pass_env),
+        inherit_env=bool(args.inherit_env),
+    )
+
+
 def _parse_allowlist(raw: str | None) -> list[str] | None:
     if raw is None:
         return None
@@ -89,26 +135,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             mat = ov.materialize(store.sources_dir)
             mounts.append(mat.ro_mount)
 
-    jit_cache: JitCacheMode = args.jit_cache
-    res = Resources(
-        account=args.account,
-        partition=args.partition,
-        nodes=args.nodes,
-        gpus_per_node=args.gpus,
-        ranks_per_node=args.ranks_per_node,
-        cpus_per_task=args.cpus_per_task,
-        time=args.time,
-        exclusive=not args.no_exclusive,
-        qos=args.qos,
-        reservation=args.reservation,
-        exclude=args.exclude,
-        env=None if args.no_container else args.env,
-        extra_mounts=mounts,
-        jit_cache=jit_cache,
-        env_allowlist=_parse_allowlist(args.env_allowlist),
-        pass_env=list(args.pass_env),
-        inherit_env=bool(args.inherit_env),
-    )
+    res = _resources_from_args(args, mounts=mounts)
     result = run_ephemeral(
         cmd,
         resources=res,
@@ -121,6 +148,88 @@ def _cmd_run(args: argparse.Namespace) -> int:
     elif args.dry_run:
         print(shlex.join(result["command"]))
     return int(result.get("exit_code", 0))
+
+
+def _cmd_srun(args: argparse.Namespace) -> int:
+    """Thin ``srun`` helper for use inside custom ``host=True`` bash scripts.
+
+    Inherits ``$SB_EDF`` and ``$SLURM_NNODES`` when inside a Slurm allocation.
+    """
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("Error: missing command after '--'.", file=sys.stderr)
+        return 2
+    edf_raw = None if args.no_container else (args.env or os.environ.get("SB_EDF"))
+    edf_path = Path(edf_raw) if edf_raw else None
+    nodes = args.nodes if args.nodes is not None else int(os.environ.get("SLURM_NNODES", "1"))
+    resources = Resources(
+        nodes=nodes,
+        gpus_per_node=args.gpus,
+        ranks_per_node=args.ranks_per_node,
+        cpus_per_task=args.cpus_per_task,
+        env=edf_path,
+    )
+    srun_cmd = build_srun_command(
+        resources,
+        cmd,
+        edf_path=edf_path,
+        include_allocation_flags=False,
+        use_container=not args.no_container,
+    )
+    if args.dry_run:
+        if args.json:
+            _emit({"dry_run": True, "command": srun_cmd}, as_json=True)
+        else:
+            print(shlex.join(srun_cmd))
+        return 0
+    return subprocess.run(srun_cmd, check=False).returncode
+
+
+def _cmd_alloc_start(args: argparse.Namespace) -> int:
+    rec = alloc_start(
+        resources=_resources_from_args(args),
+        name=args.name,
+        wait_ready=not args.no_wait,
+        wait_timeout=args.wait_timeout,
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        _emit(rec, as_json=True)
+    elif args.dry_run:
+        print(shlex.join(rec["command"]))
+    else:
+        print(rec["job_id"])
+    return 0
+
+
+def _cmd_alloc_stop(args: argparse.Namespace) -> int:
+    rec = alloc_stop(args.job_id, dry_run=args.dry_run)
+    if args.json:
+        _emit(rec, as_json=True)
+    elif args.dry_run:
+        print(shlex.join(rec["command"]))
+    else:
+        print(f"Stopped allocation {args.job_id}")
+    return 0
+
+
+def _cmd_alloc_ls(args: argparse.Namespace) -> int:
+    rows = alloc_list()
+    if args.json:
+        _emit(rows, as_json=True)
+        return 0
+    if not rows:
+        print("No tracked allocations.")
+        return 0
+    print(f"{'JOB_ID':<12} {'STATE':<12} {'NAME':<18} {'NODES':<20} {'LEFT'}")
+    for row in rows:
+        print(
+            f"{row.get('job_id', ''):<12} {row.get('state', ''):<12} "
+            f"{row.get('name', ''):<18} {row.get('nodelist', ''):<20} {row.get('time_left', '')}"
+        )
+    return 0
 
 
 def _cmd_batch(args: argparse.Namespace) -> int:
@@ -398,18 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser(
         "run", help="Run a throwaway srun command (no experiment-store clutter)."
     )
-    _add_slurm_flags(p_run, default_time="01:00:00")
-    p_run.add_argument("--nodes", type=int, default=1)
-    p_run.add_argument("--gpus", "--gpus-per-node", dest="gpus", type=int, default=4)
-    p_run.add_argument("--ranks-per-node", type=int, default=None)
-    p_run.add_argument("--cpus-per-task", type=int, default=None)
-    p_run.add_argument("--exclude", default=None)
-    p_run.add_argument("--no-exclusive", action="store_true")
-    p_run.add_argument("--env", default=DEFAULT_EDF, help="EDF .toml, alias, or image URI.")
-    p_run.add_argument("--no-container", action="store_true")
-    p_run.add_argument("--mount", action="append", default=[])
-    p_run.add_argument("--jit-cache", choices=("ritom", "tmp"), default="ritom")
-    _add_env_flags(p_run)
+    _add_resource_flags(p_run)
     p_run.add_argument("--alloc", default=None, help="Existing Slurm allocation job ID to reuse.")
     p_run.add_argument("--overlay", action="append", default=[])
     p_run.add_argument("--store", default=None)
@@ -418,6 +516,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("command", nargs=argparse.REMAINDER)
     p_run.set_defaults(func=_cmd_run)
+
+    # sb srun (inside a host bash script)
+    p_srun = sub.add_parser("srun", help="Launch an srun step inside an allocation using $SB_EDF.")
+    p_srun.add_argument("--nodes", type=int, default=None)
+    p_srun.add_argument("--gpus", "--gpus-per-node", dest="gpus", type=int, default=4)
+    p_srun.add_argument("--ranks-per-node", type=int, default=None)
+    p_srun.add_argument("--cpus-per-task", type=int, default=None)
+    p_srun.add_argument("--env", default=None, help="Override $SB_EDF container environment.")
+    p_srun.add_argument("--no-container", action="store_true")
+    p_srun.add_argument("--dry-run", action="store_true")
+    p_srun.add_argument("--json", action="store_true")
+    p_srun.add_argument("command", nargs=argparse.REMAINDER)
+    p_srun.set_defaults(func=_cmd_srun)
+
+    # sb alloc
+    p_alloc = sub.add_parser("alloc", help="Manage long-lived reusable Slurm allocations.")
+    alloc_sub = p_alloc.add_subparsers(dest="alloc_cmd", required=True)
+
+    p_alloc_start = alloc_sub.add_parser("start", help="Request a reusable Slurm allocation.")
+    _add_resource_flags(p_alloc_start, default_time="05:00:00")
+    p_alloc_start.add_argument("--name", default="sb-alloc")
+    p_alloc_start.add_argument(
+        "--no-wait", action="store_true", help="Return immediately without waiting for RUNNING."
+    )
+    p_alloc_start.add_argument("--wait-timeout", type=float, default=600.0)
+    p_alloc_start.add_argument("--dry-run", action="store_true")
+    p_alloc_start.add_argument("--json", action="store_true")
+    p_alloc_start.set_defaults(func=_cmd_alloc_start)
+
+    p_alloc_ls = alloc_sub.add_parser("ls", help="List tracked allocations and live Slurm state.")
+    p_alloc_ls.add_argument("--json", action="store_true")
+    p_alloc_ls.set_defaults(func=_cmd_alloc_ls)
+
+    p_alloc_stop = alloc_sub.add_parser("stop", help="Cancel a tracked Slurm allocation.")
+    p_alloc_stop.add_argument("job_id")
+    p_alloc_stop.add_argument("--dry-run", action="store_true")
+    p_alloc_stop.add_argument("--json", action="store_true")
+    p_alloc_stop.set_defaults(func=_cmd_alloc_stop)
 
     # sb submit
     p_submit = sub.add_parser(

@@ -246,7 +246,7 @@ def test_run_batch_critical_service_crash_aborts_group(
     assert rc == 42
 
 
-def test_cli_run_dry_run_json(
+def test_cli_run_srun_and_alloc_dry_run_json(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     edf = tmp_path / "env.toml"
@@ -276,6 +276,66 @@ def test_cli_run_dry_run_json(
     assert "--mpi=pmix" in out["command"]
     assert "--network=disable_rdzv_get" in out["command"]
     assert out["command"][-2:] == ["pytest", "-q"]
+
+    # sb srun inside a host bash script picks up $SB_EDF and $SLURM_NNODES
+    monkeypatch.setenv("SB_EDF", str(edf))
+    monkeypatch.setenv("SLURM_NNODES", "2")
+    rc2 = cli_main(["srun", "--dry-run", "--json", "--", "python", "eval.py"])
+    assert rc2 == 0
+    out2: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert "--nodes=2" in out2["command"]
+    assert f"--environment={edf}" in out2["command"]
+
+    # sb alloc start / stop dry-run (non-mutating)
+    rc3 = cli_main(["alloc", "start", "--nodes", "1", "--time", "04:00:00", "--dry-run", "--json"])
+    assert rc3 == 0
+    out3: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert out3["command"][0] == "sbatch"
+    assert "--export=NONE" in out3["command"]
+    assert "sleep infinity" in out3["command"]
+    assert not (tmp_path / "scratch" / "tmp" / "sb-allocs").exists()
+
+    rc4 = cli_main(["alloc", "stop", "123456", "--dry-run", "--json"])
+    assert rc4 == 0
+    out4: dict[str, Any] = json.loads(capsys.readouterr().out)
+    assert out4["command"] == ["scancel", "123456"]
+
+
+def test_alloc_lifecycle_start_list_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    from spellbook.runner import alloc_list, alloc_start, alloc_stop
+
+    monkeypatch.setenv("SCRATCH", str(tmp_path / "scratch"))
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "sbatch":
+            return subprocess.CompletedProcess(cmd, 0, stdout="987654;alps\n", stderr="")
+        if cmd[0] == "squeue" and "%T" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="RUNNING\n", stderr="")
+        if cmd[0] == "squeue":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="987654 RUNNING nid001234 4:59:00\n", stderr=""
+            )
+        if cmd[0] == "scancel":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    rec = alloc_start(resources=Resources(nodes=1, time="05:00:00"), name="dev-box")
+    assert rec["job_id"] == "987654"
+    assert rec["state"] == "RUNNING"
+
+    rows = alloc_list()
+    assert len(rows) == 1
+    assert rows[0]["job_id"] == "987654"
+    assert rows[0]["nodelist"] == "nid001234"
+    assert rows[0]["time_left"] == "4:59:00"
+
+    stopped = alloc_stop("987654")
+    assert stopped["stopped"] is True
+    assert alloc_list() == []
 
 
 def test_file_ready_and_tcp_ready_probes_and_roundtrip(

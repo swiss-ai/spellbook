@@ -8,7 +8,7 @@ Spellbook is split into three optional layers:
 
 | Layer | Module / CLI | Role |
 |---|---|---|
-| **Layer 1 — Runner** | `spellbook.runner`, `sb run` | Alps/Slurm execution primitive for both throwaway runs and multi-step `sbatch` jobs. No experiment-store clutter. |
+| **Layer 1 — Runner** | `spellbook.runner`, `sb run`, `sb alloc`, `sb srun` | Alps/Slurm execution primitive for both throwaway runs and multi-step `sbatch` jobs. No experiment-store clutter. |
 | **Layer 2 — Store** | `spellbook.store`, `sb submit`, `sb ls`, `sb show`, `sb diff`, `sb dag`, `sb rerun`, `sb watch` | Filesystem-first experiment store (`$SCRATCH/spellbook`), 3-level hashing (`semantic`, `exec`, `full`), hash caching, durable IR, `SourceOverlay` checkouts + `.patch` files, and self-scheduling `sbatch` checkpoint watchers. |
 | **Layer 3 — Adapters** | `spellbook.adapters` (`megatron`, `nemorl`, `vllm`, `lm_eval`, `hfconverter`) | Thin, optional helpers that compile each framework's native config into standard Layer 2 `Run`s linked by hash. |
 
@@ -46,8 +46,11 @@ uv run sb run --gpus 4 --json -- python3 -c "import torch; print(torch.cuda.devi
 # Run with the vLLM image and forward a secret from your shell without writing it to disk
 uv run sb run --env vllm --gpus 1 --pass-env HF_TOKEN -- python3 -c "import vllm; print(vllm.__version__)"
 
-# Reuse an existing Slurm allocation
-uv run sb run --alloc "$SLURM_JOB_ID" -- pytest -q
+# Reuse one interactive allocation across repeated commands
+ALLOC=$(uv run sb alloc start --nodes 1 --time 05:00:00)
+uv run sb run --alloc "$ALLOC" -- pytest -q
+uv run sb alloc ls
+uv run sb alloc stop "$ALLOC"
 ```
 
 ### 2. Tracked, hash-connected runs (Layer 2 + Layer 3)

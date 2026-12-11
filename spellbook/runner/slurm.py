@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import json
 import os
 import shlex
 import subprocess
@@ -28,6 +29,7 @@ from spellbook.schema import (
     check_schema_version,
     dc_from_dict,
     dc_to_dict,
+    now_iso,
     stamp_schema,
 )
 
@@ -660,3 +662,149 @@ def run_ephemeral(
         "log_path": str(log_path) if log_path is not None else None,
         "command": srun_cmd,
     }
+
+
+def _alloc_state_file() -> Path:
+    return default_scratch_tmp("sb-allocs") / "allocs.json"
+
+
+def _load_allocs() -> dict[str, dict[str, Any]]:
+    path = _alloc_state_file()
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text())
+    except json.JSONDecodeError:
+        return {}
+
+
+def alloc_start(
+    *,
+    resources: Resources | None = None,
+    name: str = "sb-alloc",
+    wait_ready: bool = True,
+    wait_timeout: float = 600.0,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Start a reusable long-lived interactive Slurm allocation via ``sbatch sleep infinity``."""
+    res = resources or Resources(time="05:00:00")
+    alloc_dir = default_scratch_tmp("sb-allocs")
+
+    sbatch_cmd = [
+        "sbatch",
+        "--parsable",
+        f"--job-name={name}",
+    ]
+    if res.account:
+        sbatch_cmd.append(f"--account={res.account}")
+    if res.partition:
+        sbatch_cmd.append(f"--partition={res.partition}")
+    sbatch_cmd += [
+        f"--nodes={res.nodes}",
+        f"--time={res.time}",
+        f"--output={alloc_dir}/alloc-%j.out",
+        f"--error={alloc_dir}/alloc-%j.err",
+    ]
+    if res.gpus_per_node > 0:
+        sbatch_cmd.append(f"--gres=gpu:{res.gpus_per_node}")
+    if res.exclusive:
+        sbatch_cmd.append("--exclusive")
+    if res.qos:
+        sbatch_cmd.append(f"--qos={res.qos}")
+    if res.reservation:
+        sbatch_cmd.append(f"--reservation={res.reservation}")
+    if res.exclude:
+        sbatch_cmd.append(f"--exclude={res.exclude}")
+    if not res.inherit_env and not any(
+        a == "--export" or a.startswith("--export=") for a in res.sbatch_args
+    ):
+        sbatch_cmd.append("--export=NONE")
+    sbatch_cmd.extend(res.sbatch_args)
+    sbatch_cmd += ["--wrap", "sleep infinity"]
+
+    if dry_run:
+        return {"dry_run": True, "name": name, "command": sbatch_cmd}
+
+    alloc_dir.mkdir(parents=True, exist_ok=True)
+    submit = subprocess.run(sbatch_cmd, capture_output=True, text=True, check=True)
+    job_id = submit.stdout.strip().split(";")[0]
+    if not job_id.isdigit():
+        raise ValueError(f"Unexpected sbatch output: {submit.stdout!r}")
+
+    state = "PENDING"
+    if wait_ready:
+        deadline = time.monotonic() + wait_timeout
+        while time.monotonic() < deadline:
+            sq = subprocess.run(
+                ["squeue", "-h", "-j", job_id, "-o", "%T"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            state = sq.stdout.strip() or "UNKNOWN"
+            if state == "RUNNING":
+                break
+            if state in {"CANCELLED", "FAILED", "TIMEOUT", "COMPLETED", "UNKNOWN"}:
+                raise RuntimeError(f"Allocation {job_id} entered terminal state: {state}")
+            time.sleep(2)
+        else:
+            raise TimeoutError(
+                f"Timed out waiting for allocation {job_id} to start (state={state})."
+            )
+
+    record = {
+        "job_id": job_id,
+        "name": name,
+        "state": state,
+        "created_at": now_iso(),
+        "resources": res.to_dict(),
+    }
+    allocs = _load_allocs()
+    allocs[job_id] = record
+    atomic_write_json(_alloc_state_file(), allocs)
+    return record
+
+
+def alloc_stop(job_id: str, *, dry_run: bool = False) -> dict[str, Any]:
+    """Cancel a reusable Slurm allocation and remove it from local tracking."""
+    cmd = ["scancel", job_id]
+    if dry_run:
+        return {"dry_run": True, "job_id": job_id, "command": cmd}
+    subprocess.run(cmd, check=False)
+    allocs = _load_allocs()
+    allocs.pop(job_id, None)
+    atomic_write_json(_alloc_state_file(), allocs)
+    return {"dry_run": False, "job_id": job_id, "stopped": True}
+
+
+def alloc_list() -> list[dict[str, Any]]:
+    """Return tracked interactive allocations with live Slurm state when available."""
+    allocs = _load_allocs()
+    if not allocs:
+        return []
+    job_ids = ",".join(allocs.keys())
+    sq = subprocess.run(
+        ["squeue", "-h", "-j", job_ids, "-o", "%i %T %N %L"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    live: dict[str, tuple[str, str, str]] = {}
+    if sq.returncode == 0:
+        for line in sq.stdout.splitlines():
+            parts = line.split(None, 3)
+            if len(parts) >= 2:
+                live[parts[0]] = (
+                    parts[1],
+                    parts[2] if len(parts) > 2 else "",
+                    parts[3] if len(parts) > 3 else "",
+                )
+    results: list[dict[str, Any]] = []
+    for jid, rec in allocs.items():
+        entry = dict(rec)
+        if jid in live:
+            entry["state"], entry["nodelist"], entry["time_left"] = live[jid]
+        else:
+            entry["state"] = "ENDED"
+        results.append(entry)
+    return results
