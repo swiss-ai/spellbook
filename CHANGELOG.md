@@ -4,6 +4,90 @@ Notable changes to Spellbook are documented here.
 
 ## Unreleased
 
+### Added
+
+- **Layer 1 Slurm runner (`spellbook.runner`) and `sb` CLI:** library-agnostic
+  Alps/Slurm execution core with `Resources`, `Job`, unified `Step` (container
+  `srun`, inline `bash`/`python`, external scripts, and `host=True` compute-node
+  bash or Python callables), `wait_for`, readiness probes (`HttpReady`,
+  `TcpReady`, `FileReady`), `share_node=True` (`--overlap --exact`), composable
+  host `Hook`s (`ManifestTracker`, `AutoRequeue`, `Vetnode`), throwaway `sb run`,
+  in-allocation `sb srun`, and reusable allocation commands (`sb alloc
+  start|ls|stop`).
+- **Opt-in stdlib rank shims:** `TorchDistShim` (pure Slurm one-task-per-GPU
+  launch, `numactl` NUMA binding, per-rank `/tmp` JIT caches, and opt-in
+  `NsysProfile` / `Debugpy` wrappers) and `RayShim` (single-`srun` GH200 Ray
+  cluster, `nvidia-smi topo -m` GPU-to-CPU NUMA affinity map,
+  `SLURM_RESTART_COUNT` isolation, and clean driver shutdown).
+- **Bundled Alps7 container EDFs and cache hygiene:** non-destructive per-run
+  `environment.toml` generation with bundled `megatron`, `nemo-rl`, and `vllm`
+  EDF aliases, Ritom-backed persistent caches (`HF_HOME`, `TORCH_HOME`,
+  `VLLM_CACHE_ROOT`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `WANDB_CACHE_DIR`), and
+  configurable `jit_cache="ritom" | "tmp"`.
+- **Layer 2 filesystem-first experiment store (`spellbook.store`):**
+  `$SCRATCH/spellbook` store with deterministic 3-level hashing (`semantic`,
+  `exec`, `full`), hash-ref inputs (`<hash>@step`, `<hash>@latest`),
+  content-addressed `SourceOverlay` checkouts with ordered `.patch` files,
+  `Run.vary()` lineage, and CLI commands (`sb submit`, `sb ls`, `sb show`,
+  `sb diff`).
+- **Hash-based caching and checkpoint auto-resume:** `sb submit` and
+  `Run.submit()` look up existing runs across names by target hash, verify real
+  artifacts and checkpoint completion on disk, skip active Slurm jobs (`--force`
+  to bypass), and auto-chain `afterok` dependencies between interdependent runs
+  in one file. `megatron.train(..., auto_resume=True)` resumes from
+  `$SB_RUN_DIR/outputs/checkpoints` before falling back to `init_from`.
+- **Durable versioned IR and replay (`sb rerun`):** stamps `schema_version`,
+  `spellbook_version`, and git provenance into `manifest.json`, `job.json`, and
+  watcher `state.json` with forward-version guards (`SchemaVersionError`),
+  serializes built-in hooks by stable logical `kind`, snapshots originating
+  experiment scripts into `$SB_RUN_DIR/source/`, and replays historical runs
+  directly via `sb rerun <hash>` with operational Slurm overrides.
+- **Experiment DAG visualization (`sb dag`):** builds deduplicated multi-input
+  lineage graphs and renders Mermaid (`flowchart LR`), terminal ASCII trees
+  (`--format ascii`), JSON (`--json`), and an offline interactive HTML viewer
+  (`--format html --out`) with pan/zoom, search and status filtering, light/dark
+  mode toggle, node inspector, and Shift+click semantic/exec/env diff.
+- **Hash-keyed W&B resume and DAG links:** `wandb_project`, `wandb_entity`
+  (falling back to `WANDB_ENTITY` and `~/.config/wandb/settings`, honoring
+  `WANDB_BASE_URL`), and `wandb_id="auto"` (`sb-<run_id>` with
+  `WANDB_RESUME=allow`). Displays W&B run IDs in Mermaid and ASCII outputs, and
+  adds a `W&B` badge, searchable metadata, and a clickable **Open in W&B** link
+  in the HTML DAG viewer.
+- **Self-scheduling checkpoint watcher (`sb watch`):** `sb watch
+  start|check|ls|stop` submits lightweight self-scheduling `sbatch` jobs
+  (`--begin=now+<N>minute`) that watch a training run's checkpoints and launch
+  downstream `Run`s with optional `--singleton` serialization and
+  `--stop-on-done` completion.
+- **Layer 3 thin framework adapters (`spellbook.adapters`) and examples:**
+  optional adapters for `megatron`, `nemorl`, `vllm` (single-node and PD
+  serving), `lm_eval` (defaulting to `swiss-ai/lm-evaluation-harness@main`), and
+  `hfconverter` (backed by `swiss-ai/hfconverter`), plus runnable quickstart
+  examples in `examples/`.
+
+### Changed
+
+- **Default Slurm environment isolation:** `sbatch` jobs and `sb run` now
+  isolate from login-shell variables by default (`--export=NONE` plus a
+  customizable `DEFAULT_HOST_ENV_ALLOWLIST`), with explicit secret/variable
+  forwarding via `Resources.pass_env` / `--pass-env`, custom `env_allowlist` /
+  `--env-allowlist`, and opt-out via `inherit_env=True` / `--inherit-env`.
+- **Documentation and packaging:** updated `README.md`, `examples/README.md`,
+  `containers/README.md`, `evals/README.md`, and `tools/README.md` for the v2
+  architecture, exposed the `sb` and `spellbook` console scripts, and packaged
+  bundled `containers/*/*.toml` EDFs in `pyproject.toml`.
+
+## 0.3.1 - 2026-10-11
+
+### Added
+
+- Parallel API-based lm-eval clients on one Slurm node, with separate CPU sets,
+  logs and results. The eval job waits for all clients and reports failures.
+- `CheckpointPipelineConfig` lets the existing watcher submit a model-owned
+  pipeline script. The script controls conversion, serving, evaluations and
+  cleanup. The watcher keeps its existing submitted-step tracking.
+- An hfconverter export adapter with Git commit pins for hfconverter, Megatron
+  and Bridge. It uses detached worktrees and preserves the original checkouts.
+
 ## 0.3.0 - 2026-09-22
 
 ### Added

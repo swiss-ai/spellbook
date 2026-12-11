@@ -1,6 +1,10 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "spellbook"
-version = "0.3.0"
+version = "0.3.1"
 description = "Declarative Slurm experiment runner for Megatron-LM"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,10 +19,17 @@ dependencies = [
     "wandb>=0.27.0",
 ]
 
+[project.scripts]
+spellbook = "spellbook.cli:main"
+sb = "spellbook.cli:main"
+
 [tool.setuptools.packages.find]
-include = ["spellbook*", "evals*", "tools*"]
+include = ["spellbook*", "evals*", "tools*", "containers*"]
 
 [tool.setuptools.package-data]
+"containers.megatron" = ["*.toml"]
+"containers.nemo-rl" = ["*.toml"]
+"containers.vllm" = ["*.toml"]
 evals = ["*.j2", "README.md"]
 tools = ["README.md"]
 "tools.inference" = ["*.j2", "README.md"]
