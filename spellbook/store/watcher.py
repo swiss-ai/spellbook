@@ -29,12 +29,12 @@ from spellbook.runner.slurm import (
 from spellbook.schema import (
     WATCHER_SCHEMA_VERSION,
     atomic_write_json,
-    migrate_watcher_state,
+    check_schema_version,
     now_iso,
     stamp_schema,
 )
 from spellbook.store.cache import detect_checkpoint_step
-from spellbook.store.manifest import Run, Store, _slugify
+from spellbook.store.manifest import Run, Store, _resolve_checkpoint_step, _slugify
 
 detect_latest_step = detect_checkpoint_step
 
@@ -135,6 +135,18 @@ def watch_check(
 
     latest = step if step is not None else detect_latest_step(ckpt_dir)
     if latest is None:
+        if stop_on_done and run_id is not None:
+            resolved = active_store.try_resolve_ref(run_id)
+            if resolved is not None and resolved.manifest.get("status") == "COMPLETED":
+                stop_file.parent.mkdir(parents=True, exist_ok=True)
+                stop_file.touch()
+                return {
+                    "watcher_id": wid,
+                    "target": target,
+                    "checkpoint_dir": str(ckpt_dir),
+                    "action": "stopped",
+                    "reason": "upstream_completed_no_checkpoints",
+                }
         return {
             "watcher_id": wid,
             "target": target,
@@ -165,7 +177,11 @@ def watch_check(
             "reason": "already_submitted",
         }
 
-    ckpt_ref = f"{run_id}@{latest}" if run_id is not None else str(ckpt_dir / f"iter_{latest:07d}")
+    ckpt_ref = (
+        f"{run_id}@{latest}"
+        if run_id is not None
+        else str(_resolve_checkpoint_step(ckpt_dir, str(latest)))
+    )
     factory_fn = load_checkpoint_factory(factory_file)
     downstream_runs = _invoke_factory(factory_fn, ckpt_ref, latest)
 
@@ -180,22 +196,21 @@ def watch_check(
                     run.resources.pass_env.append(key)
         if inherit_env:
             run.resources.inherit_env = True
-        if (
-            singleton
-            and idx == len(downstream_runs) - 1
-            and "--dependency=singleton" not in run.resources.sbatch_args
-        ):
-            run.resources.sbatch_args.append("--dependency=singleton")
+        use_singleton = singleton and idx == len(downstream_runs) - 1
         after = [prev_job_id] if prev_job_id is not None else None
         res = run.submit(
             active_store,
             dry_run=dry_run,
             skip_if_completed=True,
             after=after,
+            singleton=use_singleton,
+            job_name_override=f"sb_watch_eval_{wid}" if use_singleton else None,
         )
         results.append(res)
-        if not dry_run and res.get("job_id"):
-            prev_job_id = str(res["job_id"])
+        if not dry_run:
+            chained_id = res.get("job_id") or res.get("active_slurm_id")
+            if chained_id:
+                prev_job_id = str(chained_id)
 
     if not dry_run:
         _record_submitted_step(state_file, latest)
@@ -309,7 +324,9 @@ def render_watcher_script(
 
     reschedule_sbatch = ["sbatch", f"--begin=now+{interval_minutes}minute"]
     if not res.inherit_env:
-        reschedule_sbatch.append("--export=ALL")
+        export_arg = build_sbatch_export_arg(res)
+        if export_arg is not None:
+            reschedule_sbatch.append(f"--export={export_arg}")
     reschedule_sbatch.append("$THIS_SCRIPT")
 
     lines = ["#!/usr/bin/env bash"]
@@ -406,7 +423,8 @@ def watch_start(
         env_allowlist=env_allowlist,
         inherit_env=inherit_env,
     )
-    stop_file.unlink(missing_ok=True)
+    if not dry_run:
+        stop_file.unlink(missing_ok=True)
 
     res = Resources(
         env_allowlist=env_allowlist,
@@ -434,7 +452,11 @@ def watch_start(
         raise ValueError(f"Unexpected sbatch output: {submit.stdout!r}")
 
     state_path = script_path.parent / "state.json"
-    meta = migrate_watcher_state(json.loads(state_path.read_text()))
+    meta = check_schema_version(
+        json.loads(state_path.read_text()),
+        kind="watcher state.json",
+        current_version=WATCHER_SCHEMA_VERSION,
+    )
     meta["slurm_id"] = job_id
     meta["status"] = "RUNNING"
     meta["updated_at"] = now_iso()
@@ -469,7 +491,11 @@ def watch_stop(
     subprocess.run(cmd, capture_output=True, text=True, check=False)
     state_path = wdir / "state.json"
     if state_path.is_file():
-        meta = migrate_watcher_state(json.loads(state_path.read_text()))
+        meta = check_schema_version(
+            json.loads(state_path.read_text()),
+            kind="watcher state.json",
+            current_version=WATCHER_SCHEMA_VERSION,
+        )
         meta["status"] = "STOPPED"
         meta["updated_at"] = now_iso()
         atomic_write_json(state_path, stamp_schema(meta, version=WATCHER_SCHEMA_VERSION))
@@ -487,7 +513,11 @@ def watch_list(store: Store | None = None) -> list[dict[str, Any]]:
         state_path = entry / "state.json"
         if not state_path.is_file():
             continue
-        meta = migrate_watcher_state(json.loads(state_path.read_text()))
+        meta = check_schema_version(
+            json.loads(state_path.read_text()),
+            kind="watcher state.json",
+            current_version=WATCHER_SCHEMA_VERSION,
+        )
         submitted = sorted(_read_submitted_steps(entry / "submitted_steps.txt"))
         meta["submitted_steps"] = submitted
         meta["stop_requested"] = (entry / "stop").is_file()

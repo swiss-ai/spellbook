@@ -52,51 +52,54 @@ def _run_git(args: list[str], *, cwd: Path | None = None) -> str:
     return res.stdout.strip()
 
 
-def _list_submodules(repo_path: Path) -> list[str]:
-    res = subprocess.run(
-        ["git", "-C", str(repo_path), "ls-files", "--stage", "-z"],
+def _copy_git_working_tree(src: Path, dst: Path) -> None:
+    """Copy tracked and untracked non-ignored files safely (respects .gitignore, skips symlinks loops & .env*)."""
+    stage_res = subprocess.run(
+        ["git", "-c", f"safe.directory={src}", "-C", str(src), "ls-files", "--stage", "-z"],
         capture_output=True,
         check=False,
     )
-    if res.returncode != 0:
-        return []
-    submodules: list[str] = []
-    for raw in res.stdout.split(b"\x00"):
-        if not raw.startswith(b"160000 "):
+    submodules: set[str] = set()
+    if stage_res.returncode == 0:
+        for raw in stage_res.stdout.split(b"\x00"):
+            if raw.startswith(b"160000 "):
+                parts = raw.split(b"\t", 1)
+                if len(parts) == 2:
+                    submodules.add(parts[1].decode("utf-8", errors="surrogateescape").rstrip("/"))
+
+    ls_res = subprocess.run(
+        [
+            "git",
+            "-c",
+            f"safe.directory={src}",
+            "-C",
+            str(src),
+            "ls-files",
+            "-co",
+            "--exclude-standard",
+            "-z",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    for raw in ls_res.stdout.split(b"\x00"):
+        if not raw:
             continue
-        parts = raw.split(b"\t", 1)
-        if len(parts) == 2:
-            submodules.append(parts[1].decode("utf-8", errors="surrogateescape"))
-    return submodules
-
-
-def _copy_working_tree(src: Path, dst: Path, *, submodules: list[str]) -> None:
-    excludes = {".git", ".venv", "__pycache__"}
-    sub_set = {Path(s).as_posix().rstrip("/") for s in submodules}
-
-    for root, dirs, files in os.walk(src, followlinks=True):
-        rel_root = Path(root).relative_to(src)
-        rel_posix = "" if rel_root == Path(".") else rel_root.as_posix()
-
-        kept_dirs: list[str] = []
-        for d in dirs:
-            if d in excludes or d.startswith(".env"):
-                continue
-            child_posix = f"{rel_posix}/{d}" if rel_posix else d
-            if child_posix in sub_set:
-                continue
-            kept_dirs.append(d)
-        dirs[:] = kept_dirs
-
-        target_dir = dst / rel_root
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for fname in files:
-            if fname.startswith(".env"):
-                continue
-            src_file = Path(root) / fname
-            dst_file = target_dir / fname
-            if src_file.is_file():
-                shutil.copy2(src_file, dst_file)
+        rel = raw.decode("utf-8", errors="surrogateescape")
+        if rel in submodules or any(
+            part.startswith(".env") or part in (".git", ".venv", "__pycache__")
+            for part in Path(rel).parts
+        ):
+            continue
+        src_file = src / rel
+        if not src_file.exists() and not src_file.is_symlink():
+            continue
+        dst_file = dst / rel
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        if src_file.is_symlink():
+            os.symlink(os.readlink(src_file), dst_file)
+        elif src_file.is_file():
+            shutil.copy2(src_file, dst_file)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -110,7 +113,6 @@ class MaterializedOverlay:
     base_sha: str
     tree_sha: str
     patch_sha256s: dict[str, str]
-    build_cmd: list[str] | None = None
 
     @property
     def ro_mount(self) -> str:
@@ -126,7 +128,6 @@ class MaterializedOverlay:
             "base_sha": self.base_sha,
             "tree_sha": self.tree_sha,
             "patch_sha256s": dict(self.patch_sha256s),
-            "build_cmd": list(self.build_cmd) if self.build_cmd is not None else None,
         }
 
 
@@ -139,7 +140,6 @@ class SourceOverlay:
     repo: str | None = None
     ref: str | None = None
     patches: Sequence[str | Path] = dataclasses.field(default_factory=list)
-    build_cmd: list[str] | None = None
     name: str | None = None
 
     def __post_init__(self) -> None:
@@ -158,8 +158,6 @@ class SourceOverlay:
         if self.checkout is not None:
             self.checkout = str(Path(self.checkout).expanduser().resolve())
         self.patches = [str(Path(p).expanduser().resolve()) for p in self.patches]
-        if self.build_cmd is not None:
-            self.build_cmd = [str(a) for a in self.build_cmd]
         if not self.name:
             self.name = Path(self.mount).name or "overlay"
 
@@ -170,12 +168,13 @@ class SourceOverlay:
 
         patch_paths: list[Path] = []
         patch_hashes: dict[str, str] = {}
-        for raw_patch in self.patches:
+        for idx, raw_patch in enumerate(self.patches):
             p = Path(str(raw_patch))
             if not p.is_file():
                 raise FileNotFoundError(f"Overlay patch file not found: {p}")
             patch_paths.append(p)
-            patch_hashes[p.name] = sha256_file(p)
+            key = p.name if p.name not in patch_hashes else f"{idx}:{p.name}"
+            patch_hashes[key] = sha256_file(p)
 
         staging_parent = Path(tempfile.mkdtemp(prefix=f".staging-{self.name}-", dir=str(root)))
         stage = staging_parent / "tree"
@@ -205,8 +204,7 @@ class SourceOverlay:
                 )
                 stage.mkdir(parents=True, exist_ok=True)
                 _run_git(["init", "-q", str(stage)])
-                submodules = _list_submodules(src_path)
-                _copy_working_tree(src_path, stage, submodules=submodules)
+                _copy_git_working_tree(src_path, stage)
                 _run_git(["-C", str(stage), "add", "-A", "--", "."])
                 _run_git(
                     [
@@ -235,13 +233,14 @@ class SourceOverlay:
                 _run_git(["-C", str(stage), "apply", "--index", str(p)])
 
             tree_sha = _run_git(["-C", str(stage), "write-tree"])
+            # Strip synthetic .git metadata before publishing immutable read-only source tree.
+            shutil.rmtree(stage / ".git", ignore_errors=True)
             final_dir = root / f"{self.name}-{tree_sha[:12]}"
 
             if not final_dir.exists():
                 try:
                     stage.rename(final_dir)
                 except OSError:
-                    # Another concurrent process published the same content-addressed tree.
                     if not final_dir.exists():
                         raise
 
@@ -254,7 +253,6 @@ class SourceOverlay:
                 base_sha=base_sha,
                 tree_sha=tree_sha,
                 patch_sha256s=patch_hashes,
-                build_cmd=list(self.build_cmd) if self.build_cmd is not None else None,
             )
         finally:
             shutil.rmtree(staging_parent, ignore_errors=True)
@@ -267,7 +265,6 @@ class SourceOverlay:
             "repo": self.repo,
             "ref": self.ref,
             "patches": [str(p) for p in self.patches],
-            "build_cmd": list(self.build_cmd) if self.build_cmd is not None else None,
         }
 
 
@@ -278,14 +275,11 @@ def parse_overlay_spec(raw: str) -> SourceOverlay:
             f"Invalid --overlay {raw!r}; expected '/container/path=checkout_or_repo@ref[+patch:file]'."
         )
     mount, rhs = raw.split("=", 1)
-    parts = rhs.split("+")
-    base = parts[0]
-    patches: list[str] = []
-    for extra in parts[1:]:
-        if extra.startswith("patch:"):
-            patches.append(extra[len("patch:") :])
-        else:
-            raise ValueError(f"Unknown overlay modifier {extra!r}; expected 'patch:<file>'.")
+    segments = rhs.split("+patch:")
+    base = segments[0]
+    patches = segments[1:]
+    if any(not p for p in patches):
+        raise ValueError(f"Empty +patch: path in --overlay {raw!r}.")
 
     base_path = Path(base).expanduser()
     if base_path.exists():

@@ -24,9 +24,12 @@ spellbook = "spellbook.cli:main"
 sb = "spellbook.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["spellbook*", "evals*", "tools*"]
+include = ["spellbook*", "evals*", "tools*", "containers*"]
 
 [tool.setuptools.package-data]
+"containers.megatron" = ["*.toml"]
+"containers.nemo-rl" = ["*.toml"]
+"containers.vllm" = ["*.toml"]
 evals = ["*.j2", "README.md"]
 tools = ["README.md"]
 "tools.inference" = ["*.j2", "README.md"]

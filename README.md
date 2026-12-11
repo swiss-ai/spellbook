@@ -8,8 +8,8 @@ Spellbook is split into three optional layers:
 
 | Layer | Module / CLI | Role |
 |---|---|---|
-| **Layer 1 — Runner** | `spellbook.runner`, `sb run`, `sb alloc`, `sb srun` | Alps/Slurm execution primitive for both throwaway runs and multi-step `sbatch` jobs. No experiment-store clutter. |
-| **Layer 2 — Store** | `spellbook.store`, `sb submit`, `sb ls`, `sb show`, `sb diff`, `sb tree`, `sb watch` | Filesystem-first experiment store (`$SCRATCH/spellbook`), 3-level hashing (`semantic`, `exec`, `full`), hash-ref inputs (`<hash>@step`), `SourceOverlay` checkouts + `.patch` files, and self-scheduling `sbatch` checkpoint watchers. |
+| **Layer 1 — Runner** | `spellbook.runner`, `sb run` | Alps/Slurm execution primitive for both throwaway runs and multi-step `sbatch` jobs. No experiment-store clutter. |
+| **Layer 2 — Store** | `spellbook.store`, `sb submit`, `sb ls`, `sb show`, `sb diff`, `sb dag`, `sb rerun`, `sb watch` | Filesystem-first experiment store (`$SCRATCH/spellbook`), 3-level hashing (`semantic`, `exec`, `full`), hash caching, durable IR, `SourceOverlay` checkouts + `.patch` files, and self-scheduling `sbatch` checkpoint watchers. |
 | **Layer 3 — Adapters** | `spellbook.adapters` (`megatron`, `nemorl`, `vllm`, `lm_eval`, `hfconverter`) | Thin, optional helpers that compile each framework's native config into standard Layer 2 `Run`s linked by hash. |
 
 ## Install
@@ -46,10 +46,8 @@ uv run sb run --gpus 4 --json -- python3 -c "import torch; print(torch.cuda.devi
 # Run with the vLLM image and forward a secret from your shell without writing it to disk
 uv run sb run --env vllm --gpus 1 --pass-env HF_TOKEN -- python3 -c "import vllm; print(vllm.__version__)"
 
-# Reuse one interactive allocation across repeated commands
-ALLOC=$(uv run sb alloc start --nodes 1 --time 05:00:00)
-uv run sb run --alloc "$ALLOC" -- pytest -q
-uv run sb alloc stop "$ALLOC"
+# Reuse an existing Slurm allocation
+uv run sb run --alloc "$SLURM_JOB_ID" -- pytest -q
 ```
 
 ### 2. Tracked, hash-connected runs (Layer 2 + Layer 3)
@@ -79,8 +77,8 @@ uv run sb ls
 uv run sb show <hash>
 uv run sb show <hash>@latest
 uv run sb diff <hash_a> <hash_b>
-uv run sb tree [hash]
 uv run sb dag [hash]                                   # Mermaid flowchart LR
+uv run sb dag [hash] --format ascii                    # Terminal ASCII tree
 uv run sb dag [hash] --format html --out dag.html      # Interactive offline HTML viewer
 uv run sb rerun <hash> --partition normal --time 02:00:00
 ```
@@ -122,7 +120,7 @@ See [`containers/README.md`](containers/README.md) for EDF merging, cache hygien
 
 ## Key Runner & Store Features
 
-- **Unified `Step`:** One dataclass handles container `srun` commands, inline `bash`/`python`, external scripts, and `host=True` compute-node bash or Python callables (`fn=my_fn`). Multi-step jobs support `wait_for`, readiness probes (`HttpReady`, `TcpReady`, `FileReady`), `share_node=True` (`--overlap --exact`), and automatic service teardown when finite steps finish.
+- **Unified `Step`:** One dataclass handles container `srun` commands, inline `bash`/`python`, external scripts, and `host=True` compute-node bash or Python callables (`fn=my_fn`). Multi-step jobs support `wait_for`, `HttpReady` readiness probes, `share_node=True` (`--overlap --exact`), and automatic service teardown when finite steps finish.
 - **Flat vs orchestrated launch:** Single-step jobs with no hooks render a plain `launch.sh` (`exec srun ...` or `exec bash ...`). Hooked or multi-step jobs run through `sb _batch` on the compute host node.
 - **Composable `Hook`s:** `ManifestTracker` (atomic `manifest.json` updates), `AutoRequeue` (`--signal=B:USR1` + `--requeue`), and `Vetnode` (GPU health pre-check). Write custom hooks by subclassing `Hook`.
 - **Opt-in stdlib rank shims:**
@@ -132,7 +130,7 @@ See [`containers/README.md`](containers/README.md) for EDF merging, cache hygien
 - **Hash caching & checkpoint auto-resume:** `sb submit` / `Run.submit()` checks the store by hash (across renamed runs) before submitting, verifies real outputs on disk (`outputs/hf/config.json`, `outputs/eval_results/`, or checkpoint step `>= train_iters`), and skips hashes that are already completed or actively queued/running in Slurm (pass `--force` / `force=True` to bypass). `megatron.train(..., auto_resume=True)` automatically resumes from `$SB_RUN_DIR/outputs/checkpoints` when `latest_checkpointed_iteration.txt` exists (falling back to `init_from`).
 - **Content-addressed `SourceOverlay`:** Mount local checkouts or remote `repo`+`ref` snapshots read-only with ordered `.patch` files (`fail-fast` on the login node before `sbatch`).
 - **Hash-keyed W&B resume:** Set `wandb_project=...` and `wandb_id="auto"` to derive deterministic `sb-<run_id>` with `WANDB_RESUME=allow` (or an explicit ID with `WANDB_RESUME=must`).
-- **Versioned durable IR & replay (`sb rerun <hash>`):** `manifest.json`, `job.json`, and watcher `state.json` stamp `schema_version`, `spellbook_version`, and git provenance, with read-side migrators (`v0 → v1 → ...`) and forward-version guards. Built-in hooks serialize by stable logical `kind` (`manifest_tracker`, `auto_requeue`, `vetnode`) instead of internal class paths, `sb submit` snapshots the originating `.py` script into `$SB_RUN_DIR/source/`, and `sb rerun <hash>` replays any historical run directly from its versioned IR (preserving the frozen `environment.toml` while allowing `--account`/`--partition`/`--time`/`--pass-env` overrides).
+- **Versioned durable IR & replay (`sb rerun <hash>`):** `manifest.json`, `job.json`, and watcher `state.json` stamp `schema_version`, `spellbook_version`, and git provenance, with forward-version guards (`SchemaVersionError`). Built-in hooks serialize by stable logical `kind` (`manifest_tracker`, `auto_requeue`, `vetnode`) instead of internal class paths, `sb submit` snapshots the originating `.py` script into `$SB_RUN_DIR/source/`, and `sb rerun <hash>` replays any historical run directly from its versioned IR (preserving the frozen `environment.toml` while allowing `--account`/`--partition`/`--time`/`--pass-env` overrides).
 - **Cache hygiene:** Persistent caches (`HF_HOME`, `TORCH_HOME`, `VLLM_CACHE_ROOT`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `WANDB_CACHE_DIR`) go to Ritom (or scratch fallback), never `$HOME`. JIT caches follow `jit_cache="ritom" | "tmp"`.
 
 ## Environment Isolation & Secrets

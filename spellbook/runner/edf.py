@@ -78,11 +78,11 @@ def resolve_edf_input(env: str | Path) -> tuple[Path | None, str | None]:
 
 def default_cache_root(user: str | None = None, scratch: str | None = None) -> str:
     """Return the preferred shared cache root (Ritom first, scratch fallback, never $HOME)."""
+    if user is None and scratch is None and os.environ.get("RITOM"):
+        return f"{os.environ['RITOM'].rstrip('/')}/cache"
     resolved_user = user or os.environ.get("USER") or "user"
     ritom_root = Path(f"/ritom/scratch/cscs/{resolved_user}")
-    if os.environ.get("RITOM"):
-        return f"{os.environ['RITOM'].rstrip('/')}/cache"
-    if ritom_root.exists():
+    if scratch is None and ritom_root.exists():
         return f"{ritom_root}/cache"
     resolved_scratch = scratch or os.environ.get("SCRATCH")
     if resolved_scratch:

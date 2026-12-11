@@ -88,7 +88,7 @@ def test_watch_start_check_stop_and_reschedule_script(tmp_path: Path) -> None:
     script_text = Path(started["script_path"]).read_text()
     assert "#SBATCH --export=NONE" in script_text
     assert "unset SLURM_EXPORT_ENV" in script_text
-    assert "sbatch --begin=now+30minute --export=ALL" in script_text
+    assert "sbatch --begin=now+30minute --export=NONE" in script_text
     assert "trap reschedule EXIT" in script_text
     assert "--singleton" in script_text
     assert "--stop-on-done" in script_text
@@ -108,9 +108,10 @@ def test_watch_start_check_stop_and_reschedule_script(tmp_path: Path) -> None:
     assert len(checked["runs"]) == 2
     assert checked["runs"][0]["input_refs"]["checkpoint"] == f"{prep.run_id}@100"
     assert checked["runs"][1]["input_refs"]["model"] == checked["runs"][0]["id"]
-    # Final run received --dependency=singleton.
+    # Final run received stable singleton job name and CLI --dependency=singleton.
     ev_launch = Path(checked["runs"][1]["launch_script"]).read_text()
-    assert "#SBATCH --dependency=singleton" in ev_launch
+    assert f"#SBATCH --job-name=sb_watch_eval_{started['watcher_id']}" in ev_launch
+    assert "--dependency=singleton" in checked["runs"][1]["sbatch_command"]
 
     # 3. Stop creates stop marker and watch_list reports it.
     stopped = watch_stop(started["watcher_id"], store=store)

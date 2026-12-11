@@ -386,7 +386,7 @@ def test_ray_shim_defaults_to_one_rank_per_node_and_strips_slurm_env(tmp_path: P
     assert out["HAS_SLURM"] is False
     assert out["HAS_PMIX"] is False
     assert out["NOSET_CVD"] is None
-    assert (tmp_path / "ray-run" / "ray-88888" / "driver-exit.txt").read_text().strip() == "0"
+    assert (tmp_path / "ray-run" / "ray-88888-r0" / "driver-exit.txt").read_text().strip() == "0"
     assert "start --node-ip-address=10.0.0.1" in ray_log.read_text()
 
 

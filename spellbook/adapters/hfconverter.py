@@ -38,47 +38,6 @@ _DTYPE_ALIASES: dict[str, str] = {
 }
 
 
-def _normalize_dtype(dtype: str) -> str:
-    normalized = _DTYPE_ALIASES.get(dtype.lower())
-    if normalized is None:
-        raise ValueError(
-            f"Unsupported dtype {dtype!r}; expected one of 'bf16', 'fp16', 'fp32' "
-            "(or 'bfloat16', 'float16', 'float32')."
-        )
-    return normalized
-
-
-def _validate_topology(
-    *,
-    res: Resources,
-    tp: int,
-    pp: int,
-    ep: int,
-    etp: int,
-    vpp: int | None = None,
-) -> int:
-    if any(size < 1 for size in (tp, pp, ep, etp)) or (vpp is not None and vpp < 1):
-        raise ValueError("tp, pp, ep, etp, and optional vpp must all be positive integers.")
-    required_world = pp * math.lcm(tp, etp * ep)
-    world_size = res.nodes * res.gpus_per_node
-    if world_size != required_world:
-        raise ValueError(
-            f"nodes * gpus_per_node ({world_size}) must equal "
-            f"pp * lcm(tp, etp * ep) ({required_world})."
-        )
-    return required_world
-
-
-def _format_model_overrides(
-    model_overrides: dict[str, Any] | list[str] | None,
-) -> list[str]:
-    if not model_overrides:
-        return []
-    if isinstance(model_overrides, dict):
-        return [f"{k}={json.dumps(v)}" for k, v in model_overrides.items()]
-    return [str(item) for item in model_overrides]
-
-
 def _resolve_source(
     value: SourceOverlay | str | Path | None,
     *,
@@ -86,7 +45,6 @@ def _resolve_source(
     overlay_name: str,
     existing_overlays: list[SourceOverlay],
 ) -> tuple[str, list[SourceOverlay]]:
-    """Resolve a source input to its in-container root path and updated overlay list."""
     overlays = list(existing_overlays)
     if isinstance(value, SourceOverlay):
         if not any(ov.name == value.name for ov in overlays):
@@ -107,7 +65,6 @@ def _build_conversion_run(
     *,
     direction: Literal["export", "import"],
     name: str,
-    kind: str,
     positionals_shell: str,
     extra_flags: list[str],
     extra_spec: dict[str, Any],
@@ -116,39 +73,40 @@ def _build_conversion_run(
     cache_paths: list[str],
     offline: bool,
     mount_inputs_ro: bool,
-    tp: int,
-    pp: int,
-    ep: int,
-    etp: int,
-    vpp: int | None,
-    dtype: str,
-    torch_dtype: str | None,
-    pipeline_layout: str | None,
-    model_overrides: dict[str, Any] | list[str] | None,
-    trust_remote_code: bool,
-    hfconverter: SourceOverlay | str | Path | None,
-    converter_script: str,
-    megatron_root: SourceOverlay | str | Path,
-    bridge_root: SourceOverlay | str | Path,
-    cpu_memory_nodes: str | None,
-    extra_args: list[str] | None,
-    resources: Resources | None,
-    env: dict[str, str] | None,
-    hooks: list[Hook] | None,
-    overlays: list[SourceOverlay] | None,
-    strictness: Strictness,
+    vpp: int | None = None,
+    opts: dict[str, Any],
 ) -> Run:
-    resolved_dtype = _normalize_dtype(torch_dtype if torch_dtype is not None else dtype)
+    tp: int = opts["tp"]
+    pp: int = opts["pp"]
+    ep: int = opts["ep"]
+    etp: int = opts["etp"]
+    raw_dtype = opts["torch_dtype"] if opts["torch_dtype"] is not None else opts["dtype"]
+    resolved_dtype = _DTYPE_ALIASES.get(str(raw_dtype).lower())
+    if resolved_dtype is None:
+        raise ValueError(
+            f"Unsupported dtype {raw_dtype!r}; expected one of 'bf16', 'fp16', 'fp32' "
+            "(or 'bfloat16', 'float16', 'float32')."
+        )
+
+    resources: Resources | None = opts["resources"]
     res = (
         dataclasses.replace(resources)
         if resources is not None
         else Resources(nodes=1, gpus_per_node=4, env="nemo-rl")
     )
-    _validate_topology(res=res, tp=tp, pp=pp, ep=ep, etp=etp, vpp=vpp)
+    if any(size < 1 for size in (tp, pp, ep, etp)) or (vpp is not None and vpp < 1):
+        raise ValueError("tp, pp, ep, etp, and optional vpp must all be positive integers.")
+    required_world = pp * math.lcm(tp, etp * ep)
+    world_size = res.nodes * res.gpus_per_node
+    if world_size != required_world:
+        raise ValueError(
+            f"nodes * gpus_per_node ({world_size}) must equal "
+            f"pp * lcm(tp, etp * ep) ({required_world})."
+        )
 
-    all_overlays = list(overlays or [])
+    all_overlays = list(opts["overlays"] or [])
     hfconv_root, all_overlays = _resolve_source(
-        hfconverter,
+        opts["hfconverter"],
         default_overlay=SourceOverlay(
             name="hfconverter",
             repo=SWISSAI_HFCONVERTER_REPO,
@@ -159,21 +117,27 @@ def _build_conversion_run(
         existing_overlays=all_overlays,
     )
     meg_root, all_overlays = _resolve_source(
-        megatron_root,
+        opts["megatron_root"],
         default_overlay=None,
         overlay_name="megatron",
         existing_overlays=all_overlays,
     )
     br_root, all_overlays = _resolve_source(
-        bridge_root,
+        opts["bridge_root"],
         default_overlay=None,
         overlay_name="bridge",
         existing_overlays=all_overlays,
     )
 
+    converter_script: str = opts["converter_script"]
     script = Path(converter_script)
     script_path = str(script if script.is_absolute() else (Path(hfconv_root) / converter_script))
-    override_items = _format_model_overrides(model_overrides)
+    raw_overrides = opts["model_overrides"]
+    override_items = (
+        [f"{k}={json.dumps(v)}" for k, v in raw_overrides.items()]
+        if isinstance(raw_overrides, dict)
+        else [str(item) for item in (raw_overrides or [])]
+    )
 
     flags: list[str] = [
         "--tp",
@@ -192,14 +156,14 @@ def _build_conversion_run(
         "--bridge-root",
         br_root,
     ]
-    if pipeline_layout:
-        flags += ["--pipeline-layout", pipeline_layout]
+    if opts["pipeline_layout"]:
+        flags += ["--pipeline-layout", opts["pipeline_layout"]]
     for item in override_items:
         flags += ["--model-override", item]
-    if trust_remote_code:
+    if opts["trust_remote_code"]:
         flags.append("--trust-remote-code")
-    if extra_args:
-        flags.extend(str(a) for a in extra_args)
+    if opts["extra_args"]:
+        flags.extend(str(a) for a in opts["extra_args"])
 
     py_prefix = f"{meg_root}:{br_root}/src:{br_root}/scripts/conversion"
     offline_val = "1" if offline else "0"
@@ -215,6 +179,7 @@ def _build_conversion_run(
         f"{positionals_shell} {shlex.join(flags)}\n"
     )
 
+    cpu_memory_nodes: str | None = opts["cpu_memory_nodes"]
     step = Step(
         name=direction,
         bash=bash_body,
@@ -241,25 +206,26 @@ def _build_conversion_run(
 
     return Run(
         name=name,
-        kind=kind,
+        kind=f"hfconverter.{direction}_hf",
         spec={
             "converter": "swiss-ai/hfconverter",
             "converter_script": converter_script,
             "dtype": resolved_dtype,
-            "pipeline_layout": pipeline_layout,
+            "pipeline_layout": opts["pipeline_layout"],
             "model_overrides": override_items,
-            "trust_remote_code": trust_remote_code,
-            "extra_args": list(extra_args or []),
+            "trust_remote_code": opts["trust_remote_code"],
+            "extra_args": list(opts["extra_args"] or []),
             **extra_spec,
         },
         exec_spec=exec_spec,
         steps=[step],
         resources=res,
-        env=dict(env or {}),
-        hooks=list(hooks or []),
+        env=dict(opts["env"] or {}),
+        hooks=list(opts["hooks"] or []),
         overlays=all_overlays,
+        parent=opts["parent"],
         inputs=inputs,
-        strictness=strictness,
+        strictness=opts["strictness"],
         mount_inputs_ro=mount_inputs_ro,
         artifacts=artifacts,
         cache_paths=cache_paths,
@@ -292,6 +258,7 @@ def export_hf(
     bridge_root: SourceOverlay | str | Path = DEFAULT_BRIDGE_ROOT,
     cpu_memory_nodes: str | None = None,
     extra_args: list[str] | None = None,
+    parent: str | Run | None = None,
     resources: Resources | None = None,
     env: dict[str, str] | None = None,
     hooks: list[Hook] | None = None,
@@ -313,7 +280,7 @@ def export_hf(
     if expected_hf_index and expected_hf_keys:
         raise ValueError("Specify at most one of expected_hf_index or expected_hf_keys.")
 
-    extra_flags: list[str] = [
+    extra_flags = [
         "--reference-mode",
         reference_mode,
         "--max-shard-size-gib",
@@ -330,7 +297,6 @@ def export_hf(
     return _build_conversion_run(
         direction="export",
         name=name,
-        kind="hfconverter.export_hf",
         positionals_shell='"$SB_INPUT_CHECKPOINT" "$SB_INPUT_REFERENCE" "$SB_RUN_DIR/outputs/hf"',
         extra_flags=extra_flags,
         extra_spec={
@@ -344,27 +310,8 @@ def export_hf(
         cache_paths=["outputs/hf/config.json"],
         offline=True,
         mount_inputs_ro=True,
-        tp=tp,
-        pp=pp,
-        ep=ep,
-        etp=etp,
         vpp=vpp,
-        dtype=dtype,
-        torch_dtype=torch_dtype,
-        pipeline_layout=pipeline_layout,
-        model_overrides=model_overrides,
-        trust_remote_code=trust_remote_code,
-        hfconverter=hfconverter,
-        converter_script=converter_script,
-        megatron_root=megatron_root,
-        bridge_root=bridge_root,
-        cpu_memory_nodes=cpu_memory_nodes,
-        extra_args=extra_args,
-        resources=resources,
-        env=env,
-        hooks=hooks,
-        overlays=overlays,
-        strictness=strictness,
+        opts=locals(),
     )
 
 
@@ -388,6 +335,7 @@ def import_hf(
     bridge_root: SourceOverlay | str | Path = DEFAULT_BRIDGE_ROOT,
     cpu_memory_nodes: str | None = None,
     extra_args: list[str] | None = None,
+    parent: str | Run | None = None,
     resources: Resources | None = None,
     env: dict[str, str] | None = None,
     hooks: list[Hook] | None = None,
@@ -395,12 +343,15 @@ def import_hf(
     strictness: Strictness = "exec",
 ) -> Run:
     """Build a tracked HF → Megatron import ``Run`` via ``swiss-ai/hfconverter``."""
-    is_local_ref = isinstance(hf_model, (Path, Run)) or str(hf_model).startswith(("/", "."))
+    # Hub repo IDs look like "owner/model" (contain '/' and don't start with '/' or '.').
+    is_hub_id = (
+        isinstance(hf_model, str) and "/" in hf_model and not hf_model.startswith(("/", ".", "~"))
+    )
+    is_local_ref = not is_hub_id
     model_input: str | Run = hf_model if isinstance(hf_model, Run) else str(hf_model)
     return _build_conversion_run(
         direction="import",
         name=name,
-        kind="hfconverter.import_hf",
         positionals_shell='"$SB_INPUT_MODEL" "$SB_RUN_DIR/outputs/megatron"',
         extra_flags=["--hf-revision", hf_revision] if hf_revision else [],
         extra_spec={"hf_revision": hf_revision},
@@ -409,25 +360,5 @@ def import_hf(
         cache_paths=["outputs/megatron"],
         offline=is_local_ref,
         mount_inputs_ro=is_local_ref,
-        tp=tp,
-        pp=pp,
-        ep=ep,
-        etp=etp,
-        vpp=None,
-        dtype=dtype,
-        torch_dtype=torch_dtype,
-        pipeline_layout=pipeline_layout,
-        model_overrides=model_overrides,
-        trust_remote_code=trust_remote_code,
-        hfconverter=hfconverter,
-        converter_script=converter_script,
-        megatron_root=megatron_root,
-        bridge_root=bridge_root,
-        cpu_memory_nodes=cpu_memory_nodes,
-        extra_args=extra_args,
-        resources=resources,
-        env=env,
-        hooks=hooks,
-        overlays=overlays,
-        strictness=strictness,
+        opts=locals(),
     )

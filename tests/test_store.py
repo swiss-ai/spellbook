@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from spellbook import Resources, Run, SourceOverlay, Store, diff_runs, lineage_tree
+from spellbook import Resources, Run, SourceOverlay, Store, build_dag, diff_runs
 from spellbook.cli import main as cli_main
 
 
@@ -145,17 +145,16 @@ def test_separate_submission_hash_ref_resolution_and_lineage(tmp_path: Path) -> 
     diff = diff_runs(store, p_base.run_id, p_abl.run_id)
     assert diff["semantic"]["spec.precision"] == [None, "fp8_hybrid"]
 
-    tree = lineage_tree(store, ref=p_abl.run_id)
-    assert tree["focus"] == p_abl.run_id
-    root = tree["roots"][0]
-    assert root["id"] == p_base.run_id
-    child_abl = root["children"][0]
-    assert child_abl["id"] == p_abl.run_id
-    assert child_abl["children"][0]["id"] == p_eval.run_id
-    assert child_abl["children"][0]["edge"] == "in:model"
+    dag = build_dag(store, ref=p_abl.run_id)
+    assert dag["focus"] == p_abl.run_id
+    node_ids = {n["id"] for n in dag["nodes"]}
+    assert node_ids == {p_base.run_id, p_abl.run_id, p_eval.run_id}
+    edges = {(e["source"], e["target"], e["label"]) for e in dag["edges"]}
+    assert (p_base.run_id, p_abl.run_id, "parent") in edges
+    assert (p_abl.run_id, p_eval.run_id, "model@5000") in edges
 
 
-def test_run_with_source_overlay_merges_edf_and_adds_build_step(tmp_path: Path) -> None:
+def test_run_with_source_overlay_merges_edf(tmp_path: Path) -> None:
     store = Store(tmp_path / "store")
     repo = tmp_path / "megatron"
     _init_git_repo(repo)
@@ -164,11 +163,7 @@ def test_run_with_source_overlay_merges_edf_and_adds_build_step(tmp_path: Path) 
         'image = "/capstor/megachonk.sqsh"\n[annotations]\ncom.hooks.netstack.source = "artifact"\n'
     )
 
-    ov = SourceOverlay(
-        mount="/opt/megatron-lm",
-        checkout=repo,
-        build_cmd=["make", "-B", "-C", "megatron/core/datasets"],
-    )
+    ov = SourceOverlay(mount="/opt/megatron-lm", checkout=repo)
     run = Run(
         name="overlay-train",
         command=["python", "pretrain.py"],
@@ -178,15 +173,11 @@ def test_run_with_source_overlay_merges_edf_and_adds_build_step(tmp_path: Path) 
     )
     prep = run.prepare(store)
 
-    # Merged EDF preserves annotations and adds :ro overlay mount.
+    # Merged EDF preserves annotations and adds :ro overlay mount; synthetic .git is stripped.
     merged_edf = tomllib.loads((prep.run_dir / "environment.toml").read_text())
     assert merged_edf["annotations"]["com"]["hooks"]["netstack"]["source"] == "artifact"
     assert prep.overlays[0].ro_mount in merged_edf["mounts"]
-
-    # Build step prepended and main step waits for it.
-    step_names = [s.name for s in prep.job.steps]
-    assert step_names == ["build-megatron-lm", "main"]
-    assert prep.job.steps[1].wait_for == ["build-megatron-lm"]
+    assert not (prep.overlays[0].host_path / ".git").exists()
 
 
 def test_skip_if_completed_and_cli_store_commands(
@@ -249,7 +240,7 @@ def test_skip_if_completed_and_cli_store_commands(
     diff_out = json.loads(capsys.readouterr().out)
     assert diff_out["semantic"]["spec.lr"] == [1e-4, 3e-4]
 
-    assert cli_main(["tree", "--store", str(store_root)]) == 0
+    assert cli_main(["dag", "--format", "ascii", "--store", str(store_root)]) == 0
     tree_text = capsys.readouterr().out
     assert f"#{base_id} base" in tree_text
     assert f"#{var_id} lr3e4" in tree_text

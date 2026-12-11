@@ -109,6 +109,9 @@ def _step_topology(step: Step) -> dict[str, Any]:
         "ranks_per_node": step.ranks_per_node,
         "cpus_per_task": step.cpus_per_task,
         "share_node": step.share_node,
+        "cwd": step.cwd,
+        "srun_args": list(step.srun_args),
+        "env": _filter_exec_env(step.env),
         "wait_for": step.wait_for,
         "ready": step.ready.to_dict() if step.ready is not None else None,
         "rank_shim": step.rank_shim.to_dict() if step.rank_shim is not None else None,
@@ -158,21 +161,27 @@ def compute_hashes(
     env: dict[str, str],
     edf_fingerprint: dict[str, Any],
     overlays: list[MaterializedOverlay],
+    resource_topology: dict[str, Any] | None = None,
     short_len: int = 8,
 ) -> HashSet:
     """Compute layered ``semantic``, ``exec``, and ``full`` hashes for a run."""
-    semantic_payload = {
+    payload_fingerprints = {s.name: _step_payload_fingerprint(s) for s in steps}
+    semantic_payload: dict[str, Any] = {
         "v": 1,
         "kind": kind,
         "spec": spec,
         "parent": parent_ref,
         "inputs": input_refs,
     }
+    # For raw custom Runs with no declared spec dict, step payloads define experiment semantics.
+    if not spec:
+        semantic_payload["payloads"] = payload_fingerprints
     semantic_full = sha256_text(canonical_json(semantic_payload))
 
     exec_payload = {
         "semantic": semantic_full,
         "exec_spec": exec_spec,
+        "resources": resource_topology or {},
         "env": _filter_exec_env(env),
         "steps": [_step_topology(s) for s in steps],
     }
@@ -186,11 +195,10 @@ def compute_hashes(
                 "mount": ov.mount,
                 "tree_sha": ov.tree_sha,
                 "patch_sha256s": ov.patch_sha256s,
-                "build_cmd": ov.build_cmd,
             }
             for ov in sorted(overlays, key=lambda o: o.mount)
         ],
-        "payloads": {s.name: _step_payload_fingerprint(s) for s in steps},
+        "payloads": payload_fingerprints,
     }
     full_full = sha256_text(canonical_json(full_payload))
 

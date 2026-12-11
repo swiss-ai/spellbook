@@ -81,7 +81,7 @@ def _to_flag(field_name: str) -> str:
     return "--" + field_name.replace("_", "-")
 
 
-def to_args(fields: dict[str, Any]) -> list[str]:
+def to_args(fields: dict[str, Any], *, split_lists: bool = False) -> list[str]:
     """
     Translate experiment fields into a flat list of Megatron CLI arg strings.
 
@@ -105,6 +105,9 @@ def to_args(fields: dict[str, Any]) -> list[str]:
         elif isinstance(val, list):
             if flag == "--moe-layer-freq":
                 args.extend([flag, "[" + ",".join(str(x) for x in val) + "]"])
+            elif split_lists:
+                args.append(flag)
+                args.extend(str(x) for x in val)
             else:
                 args.extend([flag, " ".join(str(x) for x in val)])
         else:

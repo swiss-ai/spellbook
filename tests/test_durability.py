@@ -22,9 +22,7 @@ from spellbook import (
     Step,
     Store,
     Vetnode,
-    migrate_job,
-    migrate_manifest,
-    migrate_watcher_state,
+    check_schema_version,
     rerun_run,
 )
 from spellbook.cli import main as cli_main
@@ -64,11 +62,10 @@ def test_builtin_hooks_serialize_by_stable_kind_and_accept_legacy_symbols() -> N
     assert "symbol" in custom_encoded and "kind" not in custom_encoded
 
 
-def test_schema_migrations_v0_to_v1_and_forward_version_guard() -> None:
+def test_schema_version_check_and_forward_version_guard() -> None:
     m_v0 = {"id": "abc12345", "name": "old-run", "custom_future_note": "keep-me"}
-    m_v1 = migrate_manifest(m_v0)
+    m_v1 = check_schema_version(m_v0, kind="manifest.json", current_version=MANIFEST_SCHEMA_VERSION)
     assert m_v1["schema_version"] == MANIFEST_SCHEMA_VERSION
-    assert m_v1["jobs"] == []
     assert m_v1["custom_future_note"] == "keep-me"
 
     j_v0 = {
@@ -85,25 +82,22 @@ def test_schema_migrations_v0_to_v1_and_forward_version_guard() -> None:
             },
         ],
     }
-    j_v1 = migrate_job(j_v0)
-    assert j_v1["schema_version"] == JOB_SCHEMA_VERSION
-    assert j_v1["hooks"][0]["kind"] == "manifest_tracker"
-    assert j_v1["hooks"][1]["kind"] == "vetnode"
     restored_job = Job.from_dict(j_v0)
     assert isinstance(restored_job.hooks[0], ManifestTracker)
     assert isinstance(restored_job.hooks[1], Vetnode)
 
-    w_v1 = migrate_watcher_state({"watcher_id": "w1"})
+    w_v1 = check_schema_version(
+        {"watcher_id": "w1"}, kind="watcher state.json", current_version=WATCHER_SCHEMA_VERSION
+    )
     assert w_v1["schema_version"] == WATCHER_SCHEMA_VERSION
-    assert w_v1["singleton"] is False
 
     # Forward schema versions fail with a clear upgrade error.
     with pytest.raises(SchemaVersionError, match="newer than this Spellbook install"):
-        migrate_manifest({"schema_version": 99})
+        check_schema_version(
+            {"schema_version": 99}, kind="manifest.json", current_version=MANIFEST_SCHEMA_VERSION
+        )
     with pytest.raises(SchemaVersionError, match="newer than this Spellbook install"):
-        migrate_job({"schema_version": 99})
-    with pytest.raises(SchemaVersionError, match="newer than this Spellbook install"):
-        migrate_watcher_state({"schema_version": 99})
+        Job.from_dict({"schema_version": 99, "name": "future", "steps": []})
 
 
 def test_persisted_ir_stamps_version_and_preserves_unknown_fields(tmp_path: Path) -> None:
@@ -194,8 +188,10 @@ def test_submit_snapshots_source_and_sb_rerun_replays_without_original_files(
     exp_file.unlink()
     edf.unlink()
     frozen_edf_before = (run_dir / "environment.toml").read_text()
+    launch_before = (run_dir / "launch.sh").read_text()
+    job_before = (run_dir / "job.json").read_text()
 
-    # Replay via CLI dry-run with operational overrides (partition/account/time/pass-env).
+    # Replay via CLI dry-run with operational overrides does NOT mutate historical IR files.
     rc = cli_main(
         [
             "rerun",
@@ -219,21 +215,24 @@ def test_submit_snapshots_source_and_sb_rerun_replays_without_original_files(
     assert rerun_out["id"] == run_id
     assert rerun_out["replayed"] is True
     assert rerun_out["source_schema_version"] == JOB_SCHEMA_VERSION
+    assert "--account=acct-new" in rerun_out["sbatch_directives"]
+    assert "--partition=part-new" in rerun_out["sbatch_directives"]
+    assert "--time=02:30:00" in rerun_out["sbatch_directives"]
 
-    # Frozen EDF stayed intact; launch.sh picked up the operational overrides.
+    # Historical files stayed completely untouched on dry-run.
     assert (run_dir / "environment.toml").read_text() == frozen_edf_before
-    launch_text = (run_dir / "launch.sh").read_text()
-    assert "#SBATCH --account=acct-new" in launch_text
-    assert "#SBATCH --partition=part-new" in launch_text
-    assert "#SBATCH --time=02:30:00" in launch_text
+    assert (run_dir / "launch.sh").read_text() == launch_before
+    assert (run_dir / "job.json").read_text() == job_before
 
-    # Mock sbatch to verify real replay records replayed=True in manifest.json jobs list.
+    # Mock sbatch to verify real replay applies overrides and records replayed=True.
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(cmd, 0, stdout="777888\n", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     live = rerun_run(store, run_id, partition="part-live", dry_run=False)
     assert live["job_id"] == "777888"
+    assert "#SBATCH --partition=part-live" in (run_dir / "launch.sh").read_text()
+    assert (run_dir / "environment.toml").read_text() == frozen_edf_before
     updated = store.find_manifest(run_id)
     assert updated["status"] == "SUBMITTED"
     assert updated["jobs"][-1]["slurm_id"] == "777888"

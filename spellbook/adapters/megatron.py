@@ -118,8 +118,9 @@ def train(
 ) -> Run:
     """Compile a Megatron-LM config dict into a tracked, hash-connected Layer 2 ``Run``."""
     cfg = dict(config)
-    if data_path is not None:
-        cfg["data_path"] = data_path
+    effective_data_path = data_path if data_path is not None else cfg.get("data_path")
+    if effective_data_path is not None:
+        cfg["data_path"] = str(effective_data_path)
     resolved_wandb_project = wandb_project or cfg.get("wandb_project")
     resolved_wandb_id = wandb_id or cfg.get("wandb_id")
     if resolved_wandb_project:
@@ -131,9 +132,13 @@ def train(
             cfg.setdefault("profile_ranks", list(nsys.ranks))
 
     spec, exec_spec = _split_spec_and_exec(cfg)
-    cli_args = megatron_to_args(cfg)
-    if data_path is not None:
-        cli_args += ["--data-path", data_path]
+    if extra_args:
+        spec["extra_args"] = [str(a) for a in extra_args]
+    if entrypoint != "/opt/megatron-lm/pretrain_gpt.py":
+        exec_spec["entrypoint"] = entrypoint
+    cli_args = megatron_to_args(cfg, split_lists=True)
+    if effective_data_path is not None:
+        cli_args += ["--data-path", str(effective_data_path)]
     if extra_args:
         cli_args.extend(str(a) for a in extra_args)
 
@@ -159,7 +164,7 @@ def train(
         load_suffix = ' --load "$SB_INPUT_MODEL"' if init_from is not None else ""
 
     bash_body = (
-        f'export PYTHONPATH={shlex.quote(megatron_root)}:"${{PYTHONPATH:-}}"\n'
+        f'export PYTHONPATH={shlex.quote(megatron_root)}"${{PYTHONPATH:+:$PYTHONPATH}}"\n'
         f"{load_block}"
         f"exec python3 ${{SB_DEBUGPY_ARGS:-}} {quoted_rest} "
         f'--save "$SB_RUN_DIR/outputs/checkpoints"{load_suffix}\n'

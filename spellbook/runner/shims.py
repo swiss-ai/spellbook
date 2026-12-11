@@ -238,16 +238,17 @@ from pathlib import Path
 # 1. Capture Slurm topology before stripping launcher rank variables.
 proc_id = int(os.environ.get("SLURM_PROCID", "0"))
 job_id = os.environ.get("SLURM_JOB_ID", "local")
+restart_count = os.environ.get("SLURM_RESTART_COUNT", "0")
 total_nodes = int(os.environ.get("SLURM_NNODES", "1"))
 gpus_per_node = {self.gpus_per_node}
 total_gpus = total_nodes * gpus_per_node
 cpus = os.environ.get("SLURM_CPUS_PER_TASK", str(os.cpu_count() or 1))
 run_dir = Path(os.environ.get("SB_RUN_DIR", ".")).resolve()
 run_dir.mkdir(parents=True, exist_ok=True)
-ray_state_dir = run_dir / f"ray-{{job_id}}"
+ray_state_dir = run_dir / f"ray-{{job_id}}-r{{restart_count}}"
 ray_state_dir.mkdir(parents=True, exist_ok=True)
-ray_tmpdir = Path(f"/tmp/sb-ray-{{job_id}}")
-cache_root = Path(f"/tmp/sb-ray-cache-{{job_id}}")
+ray_tmpdir = Path(f"/tmp/sb-ray-{{job_id}}-r{{restart_count}}")
+cache_root = Path(f"/tmp/sb-ray-cache-{{job_id}}-r{{restart_count}}")
 
 # Clean shell/SSH variables that break worker shells.
 for noisy in ("BASH_ENV", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
@@ -291,12 +292,18 @@ if {self.gpu_affinity_map!r} and shutil.which("nvidia-smi"):
     topo = subprocess.run(["nvidia-smi", "topo", "-m"], capture_output=True, text=True, check=True)
     (ray_state_dir / f"topology-{{proc_id}}.txt").write_text(topo.stdout)
     lines = []
+    numa_col = -2
     for raw_line in topo.stdout.splitlines():
+        if "NUMA Affinity" in raw_line:
+            hdr = raw_line.split("NUMA Affinity")[1].split()
+            numa_col = -(len(hdr) + 1)
+            continue
         parts = raw_line.split()
         if len(parts) < 3 or not re.fullmatch(r"GPU\\d+", parts[0]):
             continue
         gpu = parts[0][3:]
-        numa_node = re.split(r"[,-]", parts[-2])[0]
+        numa_token = parts[numa_col] if abs(numa_col) <= len(parts) else parts[-2]
+        numa_node = re.split(r"[,-]", numa_token)[0]
         if not numa_node.isdigit():
             raise SystemExit(f"Cannot parse NUMA node from nvidia-smi topo line: {{raw_line!r}}")
         cpulist_path = Path(f"/sys/devices/system/node/node{{numa_node}}/cpulist")
@@ -339,10 +346,17 @@ def _write_atomic(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
+_driver_proc = None
+
+
 def _on_signal(signum, _frame) -> None:
+    if _driver_proc is not None and _driver_proc.poll() is None:
+        try:
+            _driver_proc.terminate()
+        except OSError:
+            pass
     if proc_id == 0 and not exit_file.is_file():
         _write_atomic(exit_file, f"{{128 + signum}}\\n")
-    _ray_reset()
     raise SystemExit(128 + signum)
 
 
@@ -430,7 +444,8 @@ try:
         driver_cmd = sys.argv[sep + 1 :]
         env = dict(os.environ)
         env["RAY_ADDRESS"] = ray_address
-        driver_rc = subprocess.run(driver_cmd, env=env).returncode
+        _driver_proc = subprocess.Popen(driver_cmd, env=env)
+        driver_rc = _driver_proc.wait()
         _write_atomic(exit_file, f"{{driver_rc}}\\n")
         raise SystemExit(driver_rc)
 

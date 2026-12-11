@@ -7,12 +7,26 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from evals.flags import model_args as format_model_args
 from evals.flags import to_args as lm_eval_to_args
 from spellbook.runner import Hook, Resources, SourceOverlay, Step
 from spellbook.store import Run, Strictness
 
 SWISSAI_LM_EVAL = "lm-eval[api] @ git+https://github.com/swiss-ai/lm-evaluation-harness.git@main"
+
+
+def _format_model_args(args: dict[str, Any]) -> str:
+    """Format ``--model_args`` preserving False booleans and escaping shell quotes."""
+    parts: list[str] = []
+    for key, val in args.items():
+        if val is None or val == "":
+            continue
+        if isinstance(val, bool):
+            formatted = "true" if val else "false"
+        else:
+            formatted = str(val)
+        parts.append(f"{key}={formatted}")
+    raw = ",".join(parts)
+    return raw.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$(", "\\$(")
 
 
 def evaluate(
@@ -51,7 +65,7 @@ def evaluate(
         inputs["model"] = model
         margs.setdefault("pretrained", "$SB_INPUT_MODEL")
 
-    margs_str = format_model_args(margs)
+    margs_str = _format_model_args(margs)
     extra_eval_tokens = lm_eval_to_args(dict(eval_args or {}))
 
     base_cmd = [
@@ -100,7 +114,7 @@ def evaluate(
         if resources is not None
         else Resources(
             nodes=1,
-            gpus_per_node=0 if endpoint is not None and model is None else 4,
+            gpus_per_node=0 if endpoint is not None else 4,
             ranks_per_node=1,
             env="vllm",
         )
@@ -115,6 +129,7 @@ def evaluate(
             "model_args": dict(model_args or {}),
             "eval_args": dict(eval_args or {}),
             "endpoint": endpoint,
+            "install": str(install) if isinstance(install, Path) else install,
         },
         exec_spec={"nodes": res.nodes, "gpus_per_node": res.gpus_per_node},
         steps=[step],

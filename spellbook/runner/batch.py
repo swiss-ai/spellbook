@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 import signal
-import socket
 import subprocess
 import threading
 import time
@@ -20,8 +19,8 @@ from typing import Any
 
 from spellbook.runner.edf import build_cache_env
 from spellbook.runner.slurm import Job, build_clean_host_env, build_srun_command
-from spellbook.runner.step import FileReady, HttpReady, ReadyCheck, Step, TcpReady, load_symbol
-from spellbook.schema import migrate_job
+from spellbook.runner.step import HttpReady, ReadyCheck, Step, load_symbol
+from spellbook.schema import JOB_SCHEMA_VERSION, check_schema_version
 
 
 def _resolve_allocated_nodes() -> list[str]:
@@ -42,16 +41,6 @@ def _resolve_allocated_nodes() -> list[str]:
 
 
 def _probe_once(check: ReadyCheck, *, host: str, run_dir: Path) -> bool:
-    if isinstance(check, FileReady):
-        target = Path(check.path.format(run_dir=str(run_dir)))
-        return target.is_file() and target.stat().st_size > 0
-    if isinstance(check, TcpReady):
-        target_host = check.host or host
-        try:
-            with socket.create_connection((target_host, check.port), timeout=2.0):
-                return True
-        except OSError:
-            return False
     if isinstance(check, HttpReady):
         url = check.url
         if url.startswith(":"):
@@ -81,7 +70,9 @@ class BatchContext:
         self.artifacts: dict[str, str] = {}
         self.active_procs: dict[str, subprocess.Popen[Any]] = {}
         self._lock = threading.Lock()
-        self._signaled = False
+        self._signal_received: int | None = None
+        self.signaled: bool = False
+        self.requeued: bool = False
         self._log_path = self.run_dir / "logs" / f"slurm-{self.slurm_job_id}.out"
 
     @property
@@ -242,20 +233,40 @@ class BatchContext:
                         pass
 
     def install_signals(self) -> None:
-        def _handler(signum: int, _frame: Any) -> None:
-            self._signaled = True
-            for hook in self.job.hooks:
-                hook.on_signal(signum, self)
-            # If no hook already terminated active processes, stop them on SIGTERM/SIGINT.
-            if signum in (signal.SIGTERM, signal.SIGINT):
-                self.terminate_steps(grace_sec=15.0)
+        """Install async-safe signal handlers (actual teardown runs on the main loop)."""
 
-        for sig in (signal.SIGUSR1, signal.SIGTERM, signal.SIGINT):
+        def _handler(signum: int, _frame: Any) -> None:
+            # Never acquire locks or run subprocesses inside a Python signal handler.
+            self._signal_received = signum
+            self.signaled = True
+
+        sigs: set[int] = {int(signal.SIGUSR1), int(signal.SIGTERM), int(signal.SIGINT)}
+        for hook in self.job.hooks:
+            sig_name = getattr(hook, "signal_name", None)
+            if isinstance(sig_name, str):
+                custom_sig = getattr(signal, f"SIG{sig_name}", None)
+                if custom_sig is not None:
+                    sigs.add(int(custom_sig))
+
+        for sig in sigs:
             try:
                 signal.signal(sig, _handler)
             except (ValueError, OSError):
-                # Non-main thread (e.g. unit test thread) cannot register signal handlers.
                 pass
+
+    def _handle_pending_signal(self) -> int | None:
+        """Dispatch hooks and terminate steps on the main thread when a signal was caught."""
+        signum = self._signal_received
+        if signum is None:
+            return None
+        self._signal_received = None
+        for hook in self.job.hooks:
+            try:
+                hook.on_signal(signum, self)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"[sb _batch] on_signal hook error: {exc}")
+        self.terminate_steps(grace_sec=15.0)
+        return 128 + signum
 
     def _run_fn_step(self, step: Step, done_rcs: dict[str, int]) -> None:
         assert step.fn is not None
@@ -276,11 +287,18 @@ class BatchContext:
         ready_steps: set[str] = set()
         finished_ok: set[str] = set()
         service_started_at: dict[str, float] = {}
+        service_next_probe: dict[str, float] = {}
         service_host: dict[str, str] = {}
         final_rc = 0
         aborting = False
 
         while pending or running_procs or running_threads:
+            # 0. Handle any signal received asynchronously on the main thread (no lock deadlock).
+            sig_rc = self._handle_pending_signal()
+            if sig_rc is not None:
+                final_rc = sig_rc
+                aborting = True
+
             # 1. Reap finished subprocesses
             for name in list(running_procs):
                 step, proc = running_procs[name]
@@ -304,10 +322,10 @@ class BatchContext:
                         ready_steps.add(name)
                     else:
                         self.log(f"[sb _batch] step {name!r} failed with exit code {rc}.")
-                        if step.critical:
+                        if step.critical and not aborting:
                             final_rc = rc
                             aborting = True
-                        else:
+                        elif not step.critical:
                             ready_steps.add(name)
 
             # 2. Reap finished host fn threads
@@ -327,29 +345,41 @@ class BatchContext:
                     else:
                         ready_steps.add(name)
 
-            # 3. Poll readiness probes for running services not yet ready
-            for name, (step, _proc) in list(running_procs.items()):
+            # 3. Poll readiness probes for running services (respecting ready.interval & step.critical)
+            now = time.monotonic()
+            for name, (step, proc) in list(running_procs.items()):
                 if not step.is_service or name in ready_steps:
                     continue
                 assert step.ready is not None
+                if now < service_next_probe.get(name, 0.0):
+                    continue
+                service_next_probe[name] = now + max(0.05, float(step.ready.interval))
                 if _probe_once(step.ready, host=service_host[name], run_dir=self.run_dir):
                     self.log(f"[sb _batch] service {name!r} is ready.")
                     ready_steps.add(name)
-                elif time.monotonic() - service_started_at[name] > step.ready.timeout:
+                elif now - service_started_at[name] > step.ready.timeout:
                     self.log(
                         f"[sb _batch] service {name!r} readiness timed out after {step.ready.timeout}s."
                     )
-                    final_rc = 1
-                    aborting = True
+                    if step.critical:
+                        final_rc = 1
+                        aborting = True
+                    else:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
 
             # 4. Abort if signaled or a critical failure occurred
-            if aborting or self._signaled:
+            if aborting or self.signaled:
                 pending.clear()
                 self.terminate_steps(grace_sec=15.0)
                 for _name, (_step, thread) in list(running_threads.items()):
                     thread.join(timeout=5.0)
                 running_procs.clear()
                 running_threads.clear()
+                if self.signaled and final_rc == 0:
+                    final_rc = 128 + int(signal.SIGTERM)
                 break
 
             # 5. Launch any pending steps whose wait_for dependencies are satisfied
@@ -379,6 +409,7 @@ class BatchContext:
                     running_procs[name] = (step, proc)
                     if step.is_service:
                         service_started_at[name] = time.monotonic()
+                        service_next_probe[name] = 0.0
                         nodelist = self.resolve_step_nodes(step)
                         service_host[name] = nodelist[0] if nodelist else self.master_addr
 
@@ -397,6 +428,16 @@ class BatchContext:
                 running_procs.clear()
                 break
 
+            # 7. Prevent 100% CPU spin if pending steps wait on a dead/unresolvable dependency.
+            if not launched and not running_procs and not running_threads and pending:
+                blocked = ", ".join(sorted(pending))
+                self.log(
+                    f"[sb _batch] unresolvable wait_for dependencies for pending steps: {blocked}"
+                )
+                if any(s.critical for s in pending.values()):
+                    final_rc = final_rc or 1
+                break
+
             if not launched and (running_procs or running_threads):
                 time.sleep(0.1)
 
@@ -405,7 +446,11 @@ class BatchContext:
 
 def run_batch(job_spec_path: Path) -> int:
     """Entrypoint executed on the compute batch host node by ``sb _batch``."""
-    data = migrate_job(json.loads(job_spec_path.read_text()))
+    data = check_schema_version(
+        json.loads(job_spec_path.read_text()),
+        kind="job.json",
+        current_version=JOB_SCHEMA_VERSION,
+    )
     job = Job.from_dict(data)
     edf_str = data.get("resolved_edf")
     edf_path = Path(edf_str) if edf_str else None

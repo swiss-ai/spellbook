@@ -1,8 +1,9 @@
 """Host-side composable Hook interface and built-in Alps hooks.
 
-Hooks run on the compute batch host node (never inside containers). User-defined
-subclasses placed in any experiment file serialize cleanly via ``encode_symbol``
-and are dynamically imported by ``sb _batch`` without touching Spellbook core.
+Hooks run on the compute batch host node (never inside containers). Built-in
+hooks serialize by stable logical ``kind``; user-defined subclasses placed in
+any experiment file serialize via ``encode_symbol`` and are dynamically
+imported by ``sb _batch``.
 """
 
 from __future__ import annotations
@@ -17,11 +18,18 @@ from typing import Any, ClassVar
 
 from spellbook.runner.step import encode_symbol, load_symbol
 from spellbook.schema import (
-    LEGACY_HOOK_SYMBOLS,
     MANIFEST_SCHEMA_VERSION,
     atomic_write_json,
+    dc_from_dict,
+    dc_to_dict,
     now_iso,
 )
+
+_LEGACY_HOOK_SYMBOLS: dict[str, str] = {
+    "spellbook.runner.hooks:ManifestTracker": "manifest_tracker",
+    "spellbook.runner.hooks:AutoRequeue": "auto_requeue",
+    "spellbook.runner.hooks:Vetnode": "vetnode",
+}
 
 
 class Hook:
@@ -46,18 +54,12 @@ class Hook:
 
     def to_dict(self) -> dict[str, Any]:
         if dataclasses.is_dataclass(self) and not isinstance(self, type):
-            params = dataclasses.asdict(self)
+            params = dc_to_dict(self)
         else:
             params = {k: v for k, v in vars(self).items() if not k.startswith("_")}
         if self.hook_kind is not None:
-            return {
-                "kind": self.hook_kind,
-                "params": params,
-            }
-        return {
-            "symbol": encode_symbol(type(self)),
-            "params": params,
-        }
+            return {"kind": self.hook_kind, "params": params}
+        return {"symbol": encode_symbol(type(self)), "params": params}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Hook:
@@ -67,16 +69,21 @@ class Hook:
             hook_cls = BUILTIN_HOOKS.get(str(kind))
             if hook_cls is None:
                 raise ValueError(f"Unknown built-in hook kind: {kind!r}")
-            return hook_cls(**params)
-        symbol = data.get("symbol")
-        if not isinstance(symbol, str):
-            raise TypeError(f"Hook spec must contain 'kind' or string 'symbol': {data!r}")
-        legacy_kind = LEGACY_HOOK_SYMBOLS.get(symbol)
-        if legacy_kind is not None:
-            return BUILTIN_HOOKS[legacy_kind](**params)
-        hook_cls = load_symbol(symbol)
-        if not isinstance(hook_cls, type) or not issubclass(hook_cls, Hook):
-            raise TypeError(f"Resolved symbol {symbol!r} is not a Hook subclass.")
+        else:
+            symbol = data.get("symbol")
+            if not isinstance(symbol, str):
+                raise TypeError(f"Hook spec must contain 'kind' or string 'symbol': {data!r}")
+            legacy_kind = _LEGACY_HOOK_SYMBOLS.get(symbol)
+            if legacy_kind is not None:
+                hook_cls = BUILTIN_HOOKS[legacy_kind]
+            else:
+                resolved = load_symbol(symbol)
+                if not isinstance(resolved, type) or not issubclass(resolved, Hook):
+                    raise TypeError(f"Resolved symbol {symbol!r} is not a Hook subclass.")
+                hook_cls = resolved
+        if dataclasses.is_dataclass(hook_cls):
+            dc_hook_cls: Any = hook_cls
+            return dc_from_dict(dc_hook_cls, params)
         return hook_cls(**params)
 
 
@@ -88,12 +95,6 @@ class ManifestTracker(Hook):
 
     manifest_name: str = "manifest.json"
     _started_monotonic: float = dataclasses.field(default=0.0, init=False, repr=False)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "kind": "manifest_tracker",
-            "params": {"manifest_name": self.manifest_name},
-        }
 
     def _update(self, ctx: Any, status: str, **extra: Any) -> None:
         manifest_path = Path(ctx.run_dir) / self.manifest_name
@@ -132,7 +133,10 @@ class ManifestTracker(Hook):
         duration = (
             round(time.monotonic() - self._started_monotonic, 2) if self._started_monotonic else 0.0
         )
-        status = "COMPLETED" if exit_code == 0 else "FAILED"
+        if getattr(ctx, "signaled", False):
+            status = "REQUEUED" if getattr(ctx, "requeued", False) else "SIGNALED"
+        else:
+            status = "COMPLETED" if exit_code == 0 else "FAILED"
         self._update(
             ctx,
             status,
@@ -165,7 +169,9 @@ class AutoRequeue(Hook):
         ctx.terminate_steps(grace_sec=self.grace_sec)
         if ctx.slurm_job_id and ctx.slurm_job_id != "local":
             ctx.log(f"[AutoRequeue] requeuing Slurm job {ctx.slurm_job_id}.")
-            subprocess.run(["scontrol", "requeue", ctx.slurm_job_id], check=False)
+            res = subprocess.run(["scontrol", "requeue", ctx.slurm_job_id], check=False)
+            if res.returncode == 0:
+                ctx.requeued = True
 
 
 @dataclasses.dataclass
@@ -180,10 +186,11 @@ class Vetnode(Hook):
 
     def pre_step(self, ctx: Any) -> None:
         ctx.log(f"[Vetnode] checking nodes with: {' '.join(self.command)}")
+        # Request allocated GPUs per node so Slurm cgroup confinement exposes them to nvidia-smi.
         rc = ctx.srun(
             self.command,
             ranks_per_node=1,
-            gpus_per_node=0,
+            gpus_per_node=ctx.job.resources.gpus_per_node,
             use_container=False,
             check=False,
             timeout=self.timeout_sec,

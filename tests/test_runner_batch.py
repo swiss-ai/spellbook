@@ -11,7 +11,7 @@ import pytest
 
 from spellbook.cli import main as cli_main
 from spellbook.runner import (
-    FileReady,
+    HttpReady,
     Job,
     ManifestTracker,
     Resources,
@@ -163,7 +163,12 @@ def test_run_batch_loads_user_defined_hook_and_fn_from_external_file(
 def test_run_batch_service_readiness_and_clean_shutdown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import socket
+
     monkeypatch.delenv("SLURM_NODELIST", raising=False)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
 
     client_saw_ready = tmp_path / "client_ok.txt"
     job = Job(
@@ -172,23 +177,29 @@ def test_run_batch_service_readiness_and_clean_shutdown(
             Step(
                 "server",
                 host=True,
-                python="""
-                    import os, time
-                    from pathlib import Path
-                    time.sleep(0.15)
-                    (Path(os.environ["SB_RUN_DIR"]) / "server.ready").write_text("ok")
-                    time.sleep(60)
+                python=f"""
+                    import http.server, time
+                    time.sleep(0.1)
+                    class H(http.server.BaseHTTPRequestHandler):
+                        def do_GET(self):
+                            self.send_response(200)
+                            self.end_headers()
+                            self.wfile.write(b"ok")
+                        def log_message(self, *args):
+                            pass
+                    http.server.HTTPServer(("127.0.0.1", {port}), H).serve_forever()
                 """,
-                ready=FileReady("{run_dir}/server.ready", timeout=10.0, interval=0.05),
+                ready=HttpReady(f"http://127.0.0.1:{port}/health", timeout=10.0, interval=0.05),
             ),
             Step(
                 "client",
                 host=True,
                 wait_for=["server"],
                 python=f"""
-                    import os
+                    import urllib.request
                     from pathlib import Path
-                    assert (Path(os.environ["SB_RUN_DIR"]) / "server.ready").read_text() == "ok"
+                    body = urllib.request.urlopen("http://127.0.0.1:{port}/health").read().decode()
+                    assert body == "ok"
                     Path({str(client_saw_ready)!r}).write_text("done")
                 """,
             ),
@@ -215,7 +226,7 @@ def test_run_batch_critical_service_crash_aborts_group(
                 "server",
                 host=True,
                 python="import sys; sys.exit(42)",
-                ready=FileReady("{run_dir}/never.ready", timeout=10.0, interval=0.05),
+                ready=HttpReady("http://127.0.0.1:1/health", timeout=10.0, interval=0.05),
                 critical=True,
             ),
             Step(
@@ -233,7 +244,7 @@ def test_run_batch_critical_service_crash_aborts_group(
     assert rc == 42
 
 
-def test_cli_run_srun_and_alloc_dry_run_json(
+def test_cli_run_dry_run_json(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     edf = tmp_path / "env.toml"
@@ -263,24 +274,3 @@ def test_cli_run_srun_and_alloc_dry_run_json(
     assert "--mpi=pmix" in out["command"]
     assert "--network=disable_rdzv_get" in out["command"]
     assert out["command"][-2:] == ["pytest", "-q"]
-
-    # sb srun inside a host bash script picks up $SB_EDF and $SLURM_NNODES
-    monkeypatch.setenv("SB_EDF", str(edf))
-    monkeypatch.setenv("SLURM_NNODES", "2")
-    rc2 = cli_main(["srun", "--dry-run", "--json", "--", "python", "eval.py"])
-    assert rc2 == 0
-    out2 = json.loads(capsys.readouterr().out)
-    assert "--nodes=2" in out2["command"]
-    assert f"--environment={edf}" in out2["command"]
-
-    # sb alloc start / stop dry-run
-    rc3 = cli_main(["alloc", "start", "--nodes", "1", "--time", "04:00:00", "--dry-run", "--json"])
-    assert rc3 == 0
-    out3 = json.loads(capsys.readouterr().out)
-    assert out3["command"][0] == "sbatch"
-    assert "sleep infinity" in out3["command"]
-
-    rc4 = cli_main(["alloc", "stop", "123456", "--dry-run", "--json"])
-    assert rc4 == 0
-    out4 = json.loads(capsys.readouterr().out)
-    assert out4["command"] == ["scancel", "123456"]

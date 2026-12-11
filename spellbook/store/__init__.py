@@ -1,4 +1,4 @@
-"""Layer 2 opt-in experiment store, 3-level hashing, and lineage queries."""
+"""Layer 2 opt-in experiment store, 3-level hashing, caching, watcher, and DAG queries."""
 
 from spellbook.store.cache import (
     CacheState,
@@ -6,7 +6,7 @@ from spellbook.store.cache import (
     evaluate_manifest_cache,
     find_cached_state,
 )
-from spellbook.store.dag import build_dag, format_html, format_mermaid
+from spellbook.store.dag import build_dag, format_ascii_tree, format_html, format_mermaid
 from spellbook.store.hashing import HashSet, Strictness, canonicalize, compute_hashes
 from spellbook.store.manifest import (
     PreparedRun,
@@ -17,14 +17,7 @@ from spellbook.store.manifest import (
     rerun_run,
     snapshot_source_file,
 )
-from spellbook.store.query import (
-    diff_runs,
-    format_diff,
-    format_tree,
-    lineage_tree,
-    list_runs,
-    show_run,
-)
+from spellbook.store.query import diff_runs, format_diff, list_runs, show_run
 from spellbook.store.watcher import (
     detect_latest_step,
     render_watcher_script,
@@ -51,11 +44,10 @@ __all__ = [
     "diff_runs",
     "evaluate_manifest_cache",
     "find_cached_state",
+    "format_ascii_tree",
     "format_diff",
     "format_html",
     "format_mermaid",
-    "format_tree",
-    "lineage_tree",
     "list_runs",
     "render_watcher_script",
     "rerun_run",

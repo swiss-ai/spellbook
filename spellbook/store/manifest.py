@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,11 +18,12 @@ from spellbook.runner.shims import RankShim
 from spellbook.runner.slurm import Job, Resources
 from spellbook.runner.step import Step
 from spellbook.schema import (
+    JOB_SCHEMA_VERSION,
     MANIFEST_SCHEMA_VERSION,
+    SchemaVersionError,
     atomic_write_json,
+    check_schema_version,
     git_output,
-    migrate_job,
-    migrate_manifest,
     now_iso,
     sha256_file,
     stamp_schema,
@@ -149,9 +151,18 @@ class Store:
         return self.runs_dir / f"{run_id}-{_slugify(name)}"
 
     def read_manifest(self, path: Path) -> dict[str, Any]:
-        """Read and migrate a single ``manifest.json`` file."""
+        """Read and validate a single ``manifest.json`` file."""
         raw = json.loads(path.read_text())
-        data = migrate_manifest(raw)
+        data = check_schema_version(
+            raw, kind="manifest.json", current_version=MANIFEST_SCHEMA_VERSION
+        )
+        data.setdefault("status", "PREPARED")
+        data.setdefault("hashes", {})
+        data.setdefault("input_refs", {})
+        data.setdefault("inputs", {})
+        data.setdefault("overlays", [])
+        data.setdefault("artifacts", {})
+        data.setdefault("jobs", [])
         data.setdefault("run_dir", str(path.parent.resolve()))
         return data
 
@@ -168,6 +179,9 @@ class Store:
                 manifests.append(self.read_manifest(mpath))
             except json.JSONDecodeError:
                 continue
+            except SchemaVersionError as exc:
+                print(f"[spellbook] skipping {mpath}: {exc}", file=sys.stderr)
+                continue
         manifests.sort(key=lambda m: str(m.get("created_at", "")))
         return manifests
 
@@ -180,21 +194,34 @@ class Store:
         return path
 
     def find_manifest(self, prefix: str) -> dict[str, Any]:
-        """Find a single manifest matching ``prefix`` against id or any of the 3 hashes."""
+        """Find a single manifest matching ``prefix`` (priority: exact id -> id prefix -> hash prefix)."""
         needle = prefix.lstrip("#").strip()
         if not needle:
             raise KeyError("Empty run hash reference.")
-        matches: list[dict[str, Any]] = []
-        for m in self.iter_manifests():
-            hashes = m.get("hashes", {})
-            candidates = [
-                str(m.get("id", "")),
-                str(hashes.get("semantic", "")),
-                str(hashes.get("exec", "")),
-                str(hashes.get("full", "")),
-            ]
-            if any(c and c.startswith(needle) for c in candidates):
-                matches.append(m)
+        manifests = self.iter_manifests()
+
+        exact = [m for m in manifests if str(m.get("id", "")) == needle]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            ids = ", ".join(f"{m['id']} ({m['name']})" for m in exact)
+            raise ValueError(f"Ambiguous run id {prefix!r}; matches: {ids}")
+
+        id_prefix = [m for m in manifests if str(m.get("id", "")).startswith(needle)]
+        if len(id_prefix) == 1:
+            return id_prefix[0]
+        if len(id_prefix) > 1:
+            ids = ", ".join(f"{m['id']} ({m['name']})" for m in id_prefix)
+            raise ValueError(f"Ambiguous hash prefix {prefix!r}; matches: {ids}")
+
+        matches = [
+            m
+            for m in manifests
+            if any(
+                str(m.get("hashes", {}).get(tier, "")).startswith(needle)
+                for tier in ("semantic", "exec", "full")
+            )
+        ]
         if not matches:
             raise KeyError(f"No run matching hash prefix {prefix!r} in store {self.root}")
         if len(matches) > 1:
@@ -351,6 +378,12 @@ class Run:
         shorthand_keys = {"command", "bash", "python", "script", "fn"}
         replacing_payload = bool(shorthand_keys & set(overrides))
         steps_val = None if replacing_payload else overrides.pop("steps", list(self.steps or []))
+        inherited_host = self.steps[0].host if (replacing_payload and self.steps) else self.host
+        inherited_shim = (
+            self.steps[0].rank_shim if (replacing_payload and self.steps) else self.rank_shim
+        )
+        # Never inherit an explicit parent W&B run ID (keep "auto" so child derives its own ID).
+        default_wandb_id = "auto" if self.wandb_id == "auto" else None
 
         kwargs: dict[str, Any] = {
             "name": name,
@@ -358,6 +391,8 @@ class Run:
             "spec": new_spec,
             "exec_spec": new_exec,
             "steps": steps_val,
+            "host": overrides.pop("host", inherited_host),
+            "rank_shim": overrides.pop("rank_shim", inherited_shim),
             "resources": overrides.pop("resources", dataclasses.replace(self.resources)),
             "env": new_env,
             "hooks": overrides.pop("hooks", list(self.hooks)),
@@ -369,7 +404,7 @@ class Run:
             "mount_inputs_ro": overrides.pop("mount_inputs_ro", self.mount_inputs_ro),
             "artifacts": overrides.pop("artifacts", dict(self.artifacts)),
             "wandb_project": overrides.pop("wandb_project", self.wandb_project),
-            "wandb_id": overrides.pop("wandb_id", self.wandb_id),
+            "wandb_id": overrides.pop("wandb_id", default_wandb_id),
             "wandb_resume": overrides.pop("wandb_resume", self.wandb_resume),
             "source_file": overrides.pop("source_file", self.source_file),
             "cache_paths": overrides.pop("cache_paths", list(self.cache_paths)),
@@ -378,16 +413,18 @@ class Run:
         kwargs.update(overrides)
         return Run(**kwargs)
 
-    def _resolve_parent_id(self, store: Store) -> str | None:
+    def _resolve_parent_id(self, store: Store, *, prepare_upstreams: bool = True) -> str | None:
         if self.parent is None:
             return None
         if isinstance(self.parent, Run):
-            return self.parent.prepare(store).run_id
+            if prepare_upstreams:
+                return self.parent.prepare(store).run_id
+            return self.parent._resolve_identity(store, prepare_upstreams=False)[-1]
         resolved = store.try_resolve_ref(self.parent)
         return resolved.run_id if resolved is not None else self.parent.lstrip("#")
 
     def _resolve_identity(
-        self, active_store: Store
+        self, active_store: Store, *, prepare_upstreams: bool = True
     ) -> tuple[
         list[MaterializedOverlay],
         str | None,
@@ -403,16 +440,30 @@ class Run:
         assert self.steps is not None
 
         materialized_overlays = [ov.materialize(active_store.sources_dir) for ov in self.overlays]
-        parent_id = self._resolve_parent_id(active_store)
+        parent_id = self._resolve_parent_id(active_store, prepare_upstreams=prepare_upstreams)
         input_refs: dict[str, str] = {}
         input_paths: dict[str, str] = {}
         extra_mounts = list(self.resources.extra_mounts)
 
         for key, raw_val in sorted(self.inputs.items()):
             if isinstance(raw_val, Run):
-                upstream = raw_val.prepare(active_store)
-                input_refs[key] = upstream.run_id
-                resolved_path = str(active_store.resolve_ref(upstream.run_id).path)
+                if prepare_upstreams:
+                    upstream = raw_val.prepare(active_store)
+                    up_id = upstream.run_id
+                    resolved_path = str(active_store.resolve_ref(up_id).path)
+                else:
+                    up_id = raw_val._resolve_identity(active_store, prepare_upstreams=False)[-1]
+                    existing = active_store.try_resolve_ref(up_id)
+                    resolved_path = (
+                        str(existing.path)
+                        if existing is not None
+                        else str(
+                            active_store.run_dir_for(up_id, raw_val.name)
+                            / "outputs"
+                            / "checkpoints"
+                        )
+                    )
+                input_refs[key] = up_id
                 input_paths[key] = resolved_path
             else:
                 resolved = active_store.try_resolve_ref(str(raw_val))
@@ -433,6 +484,12 @@ class Run:
                 extra_mounts.append(ov.ro_mount)
 
         edf_fp = fingerprint_edf(self.resources.env)
+        resource_topology = {
+            "nodes": self.resources.nodes,
+            "gpus_per_node": self.resources.gpus_per_node,
+            "ranks_per_node": self.resources.ranks_per_node,
+            "extra_mounts": list(self.resources.extra_mounts),
+        }
         hashes = compute_hashes(
             kind=self.kind,
             spec=self.spec,
@@ -443,6 +500,7 @@ class Run:
             env=self.env,
             edf_fingerprint=edf_fp,
             overlays=materialized_overlays,
+            resource_topology=resource_topology,
         )
         run_id = hashes.for_strictness(self.strictness)
         return (
@@ -464,7 +522,9 @@ class Run:
     ) -> tuple[CacheState, HashSet]:
         """Check whether an equivalent run hash is already completed, active, or resumable."""
         active_store = store or Store()
-        _, _, _, _, _, _, hashes, run_id = self._resolve_identity(active_store)
+        _, _, _, _, _, _, hashes, run_id = self._resolve_identity(
+            active_store, prepare_upstreams=False
+        )
         state = find_cached_state(
             active_store,
             run_id=run_id,
@@ -476,7 +536,14 @@ class Run:
         )
         return state, hashes
 
-    def prepare(self, store: Store | None = None) -> PreparedRun:
+    def prepare(
+        self,
+        store: Store | None = None,
+        *,
+        run_dir_override: Path | None = None,
+        job_name_override: str | None = None,
+        _identity: tuple[Any, ...] | None = None,
+    ) -> PreparedRun:
         """Materialize overlays, resolve hash inputs, compute 3-level hashes, and render Job."""
         active_store = store or Store()
         assert self.steps is not None
@@ -489,45 +556,21 @@ class Run:
             edf_fp,
             hashes,
             run_id,
-        ) = self._resolve_identity(active_store)
-        run_dir = active_store.run_dir_for(run_id, self.name)
+        ) = _identity if _identity is not None else self._resolve_identity(active_store)
+        run_dir = (
+            run_dir_override.resolve()
+            if run_dir_override is not None
+            else active_store.run_dir_for(run_id, self.name)
+        )
         outputs_dir = run_dir / "outputs"
         checkpoints_dir = outputs_dir / "checkpoints"
         checkpoints_dir.mkdir(parents=True, exist_ok=True)
 
-        # 4. Assemble hooks & optional 1-node overlay build step(s).
         hooks = list(self.hooks)
         if self.track_status and not any(isinstance(h, ManifestTracker) for h in hooks):
             hooks.insert(0, ManifestTracker())
 
         job_steps = list(self.steps)
-        build_step_names: list[str] = []
-        build_steps: list[Step] = []
-        for ov in materialized_overlays:
-            if ov.build_cmd:
-                sname = f"build-{_slugify(ov.name)}"
-                build_step_names.append(sname)
-                build_steps.append(
-                    Step(
-                        name=sname,
-                        command=ov.build_cmd,
-                        nodes=[0],
-                        gpus_per_node=0,
-                        ranks_per_node=1,
-                        cpus_per_task=4,
-                        cwd=str(ov.host_path),
-                    )
-                )
-        if build_steps:
-            # Make existing root steps wait for overlay builds to finish first.
-            patched_steps: list[Step] = []
-            for s in job_steps:
-                if not s.wait_for:
-                    patched_steps.append(dataclasses.replace(s, wait_for=list(build_step_names)))
-                else:
-                    patched_steps.append(s)
-            job_steps = build_steps + patched_steps
-
         job_env = dict(self.env)
         wandb_meta: dict[str, str] = {}
         if self.wandb_project:
@@ -553,7 +596,7 @@ class Run:
 
         job_resources = dataclasses.replace(self.resources, extra_mounts=extra_mounts)
         job = Job(
-            name=f"{self.name}-{run_id}",
+            name=job_name_override or f"{self.name}-{run_id}",
             steps=job_steps,
             resources=job_resources,
             env=job_env,
@@ -656,14 +699,28 @@ class Run:
         skip_if_completed: bool | None = None,
         skip_if_active: bool = True,
         after: list[str] | None = None,
+        singleton: bool = False,
+        job_name_override: str | None = None,
     ) -> dict[str, Any]:
         """Prepare and submit the run, hitting the hash cache by default unless ``force=True``."""
         active_store = store or Store()
         use_cache = (not force) if skip_if_completed is None else (skip_if_completed and not force)
 
         resuming_step: int | None = None
+        resume_dir: Path | None = None
+        resolved_identity: tuple[Any, ...] | None = None
         if use_cache:
-            cache_state, hashes = self.check_cache(active_store)
+            resolved_identity = self._resolve_identity(active_store, prepare_upstreams=False)
+            hashes: HashSet = resolved_identity[6]
+            run_id: str = resolved_identity[7]
+            cache_state = find_cached_state(
+                active_store,
+                run_id=run_id,
+                hashes=hashes,
+                strictness=self.strictness,
+                expected_paths=self.cache_paths,
+                target_step=self.cache_target_step,
+            )
             if cache_state.state == "completed" or (
                 skip_if_active and cache_state.state == "active"
             ):
@@ -683,8 +740,20 @@ class Run:
                 }
             if cache_state.state == "partial":
                 resuming_step = cache_state.latest_step
+                # Reuse existing partial run_dir so cross-name runs resume from saved checkpoints.
+                if cache_state.run_dir is not None and cache_state.run_dir.is_dir():
+                    resume_dir = cache_state.run_dir
 
-        prepared = self.prepare(active_store)
+        # Only reuse cached identity when no upstream Run objects need preparation.
+        has_run_upstreams = isinstance(self.parent, Run) or any(
+            isinstance(v, Run) for v in self.inputs.values()
+        )
+        prepared = self.prepare(
+            active_store,
+            run_dir_override=resume_dir,
+            job_name_override=job_name_override,
+            _identity=None if has_run_upstreams else resolved_identity,
+        )
 
         after_job_ids: list[str] = []
         for ref in after or []:
@@ -699,6 +768,7 @@ class Run:
             run_dir=prepared.run_dir,
             dry_run=dry_run,
             after_job_ids=after_job_ids or None,
+            singleton=singleton,
         )
         result["id"] = prepared.run_id
         result["hashes"] = prepared.hashes.to_dict()
@@ -740,13 +810,7 @@ def rerun_run(
     inherit_env: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Replay a historical run directly from its versioned IR (``job.json`` + ``manifest.json``).
-
-    Never imports the original Python experiment script or Layer 3 adapters.
-    Preserves the frozen ``environment.toml`` inside ``run_dir`` while allowing
-    safe operational Slurm overrides (account, partition, time, qos, reservation,
-    dependencies, and env allowlist/pass-through).
-    """
+    """Replay a historical run directly from its versioned IR (``job.json`` + ``manifest.json``)."""
     manifest = store.find_manifest(ref)
     run_id = str(manifest["id"])
     run_dir = Path(manifest["run_dir"])
@@ -756,7 +820,11 @@ def rerun_run(
             f"Run #{run_id} ({run_dir}) has no job.json IR; cannot replay without it."
         )
 
-    raw_job = migrate_job(json.loads(job_spec_path.read_text()))
+    raw_job = check_schema_version(
+        json.loads(job_spec_path.read_text()),
+        kind="job.json",
+        current_version=JOB_SCHEMA_VERSION,
+    )
     job = Job.from_dict(raw_job)
 
     if account is not None:
@@ -792,7 +860,10 @@ def rerun_run(
         dry_run=dry_run,
         after_job_ids=after_job_ids or None,
         reuse_existing_edf=True,
+        skip_render_on_dry_run=True,
     )
+    if dry_run:
+        result["sbatch_directives"] = job.sbatch_directives(run_dir / "logs")
     result["id"] = run_id
     result["hashes"] = dict(manifest.get("hashes", {}))
     result["replayed"] = True

@@ -40,14 +40,14 @@ def _dag_edges_for_manifest(manifest: dict[str, Any]) -> list[dict[str, Any]]:
 
     for input_name, ref in sorted(manifest.get("input_refs", {}).items()):
         ref_str = str(ref)
-        if "/" in ref_str:
-            continue
         if "@" in ref_str:
             up_id, selector = ref_str.split("@", 1)
             label = f"{input_name}@{selector}"
         else:
             up_id, selector = ref_str, None
             label = input_name
+        if "/" in up_id:
+            continue
         if up_id and up_id != target:
             edges.append(
                 {
@@ -74,10 +74,8 @@ def _compute_depths(node_ids: list[str], edges: list[dict[str, Any]]) -> dict[st
 
     depth: dict[str, int] = dict.fromkeys(node_ids, 0)
     q: deque[str] = deque(nid for nid in node_ids if indeg[nid] == 0)
-    visited: set[str] = set()
     while q:
         cur = q.popleft()
-        visited.add(cur)
         for nxt in adj[cur]:
             depth[nxt] = max(depth[nxt], depth[cur] + 1)
             indeg[nxt] -= 1
@@ -92,7 +90,7 @@ def build_dag(store: Store, ref: str | None = None) -> dict[str, Any]:
     by_id: dict[str, dict[str, Any]] = {str(m["id"]): m for m in manifests}
 
     all_edges: list[dict[str, Any]] = []
-    seen_edge_keys: set[tuple[str, str, str]] = set()
+    seen_edge_keys: set[tuple[str, str, str, str]] = set()
     parents_of: dict[str, list[str]] = {rid: [] for rid in by_id}
     children_of: dict[str, list[str]] = {rid: [] for rid in by_id}
 
@@ -101,7 +99,7 @@ def build_dag(store: Store, ref: str | None = None) -> dict[str, Any]:
             src = edge["source"]
             if src not in by_id:
                 continue
-            key = (src, rid, edge["label"])
+            key = (src, rid, str(edge.get("kind", "")), edge["label"])
             if key in seen_edge_keys:
                 continue
             seen_edge_keys.add(key)
@@ -180,7 +178,54 @@ def _mermaid_node_id(run_id: str) -> str:
 
 
 def _mermaid_escape(text: str) -> str:
-    return text.replace("\\", "\\\\").replace('"', "'").replace("|", "/")
+    return (
+        text.replace("\\", "\\\\")
+        .replace('"', "'")
+        .replace("|", "/")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+
+
+def format_ascii_tree(dag: dict[str, Any]) -> str:
+    """Render a DAG dict as a compact terminal ASCII tree."""
+    nodes = dag.get("nodes", [])
+    if not nodes:
+        return "(no runs in store)"
+    by_id = {n["id"]: n for n in nodes}
+    children_of: dict[str, list[tuple[str, str]]] = {nid: [] for nid in by_id}
+    has_parent: set[str] = set()
+    for edge in dag.get("edges", []):
+        children_of[edge["source"]].append((str(edge["label"]), edge["target"]))
+        has_parent.add(edge["target"])
+    roots = [nid for nid in by_id if nid not in has_parent]
+    if not roots:
+        roots = [dag["focus"]] if dag.get("focus") in by_id else [nodes[0]["id"]]
+
+    lines: list[str] = []
+
+    def _walk(
+        rid: str, edge: str | None, prefix: str, is_last: bool, is_root: bool, seen: set[str]
+    ) -> None:
+        node = by_id[rid]
+        edge_lbl = f"[{edge}] " if edge else ""
+        marker = " *" if node.get("focus") else ""
+        label = f"{edge_lbl}#{rid} {node['name']} ({node['kind']}, {node['status']}){marker}"
+        if is_root:
+            lines.append(label)
+            child_prefix = ""
+        else:
+            lines.append(prefix + ("└── " if is_last else "├── ") + label)
+            child_prefix = prefix + ("    " if is_last else "│   ")
+        kids = [(lbl, cid) for lbl, cid in children_of[rid] if cid not in seen]
+        for idx, (lbl, cid) in enumerate(kids):
+            _walk(cid, lbl, child_prefix, idx == len(kids) - 1, False, seen | {rid})
+
+    for idx, root_id in enumerate(roots):
+        if idx > 0:
+            lines.append("")
+        _walk(root_id, None, "", True, True, set())
+    return "\n".join(lines)
 
 
 def _status_class(status: str) -> str:
@@ -239,8 +284,8 @@ def format_mermaid(dag: dict[str, Any]) -> str:
 def format_html(dag: dict[str, Any]) -> str:
     """Render a self-contained, zero-dependency interactive HTML DAG viewer."""
     mermaid_src = format_mermaid(dag)
-    payload_json = json.dumps(dag, sort_keys=True).replace("</", "<\\/")
-    mermaid_json = json.dumps(mermaid_src).replace("</", "<\\/")
+    payload_json = json.dumps(dag, sort_keys=True).replace("</", "<\\/").replace("<!--", "<\\!--")
+    mermaid_json = json.dumps(mermaid_src).replace("</", "<\\/").replace("<!--", "<\\!--")
     store_label = html.escape(str(dag.get("store_root", "")))
     focus_label = f"Focus #{html.escape(str(dag['focus']))}" if dag.get("focus") else "All runs"
 
@@ -790,6 +835,7 @@ function svgEl(tag, attrs = {{}}) {{
 
 function renderGraph() {{
   svg.innerHTML = "";
+  stage.querySelectorAll(".empty-state").forEach((el) => el.remove());
   if (!DAG.nodes.length) {{
     const box = document.createElement("div");
     box.className = "empty-state";

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from spellbook import Debugpy, NsysProfile, Resources, Store, lineage_tree
+from spellbook import Debugpy, NsysProfile, Resources, Store, build_dag
 from spellbook.adapters import hfconverter, lm_eval, megatron, nemorl, vllm
 from spellbook.runner import HttpReady, RayShim, TorchDistShim
 
@@ -149,14 +149,18 @@ def test_end_to_end_hash_connected_lifecycle_across_all_adapters(tmp_path: Path)
     p_rl_default = rl_default.prepare(store)
     assert p_rl_default.manifest["env"]["path"].endswith("containers/nemo-rl/nemo-rl-alps7.toml")
 
-    # Verify the full connected lineage tree from pretrain -> bridge -> {lm_eval, vllm, nemorl}
-    tree = lineage_tree(store, ref=p_exp.run_id)
-    root = tree["roots"][0]
-    assert root["id"] == p_base.run_id
-    exp_node = root["children"][0]
-    assert exp_node["id"] == p_exp.run_id
-    downstream_ids = {child["id"] for child in exp_node["children"]}
-    assert downstream_ids == {p_ev.run_id, p_srv.run_id, p_rl.run_id}
+    # Verify the full connected lineage DAG from pretrain -> hfconverter -> {lm_eval, vllm, nemorl}
+    dag = build_dag(store, ref=p_exp.run_id)
+    assert dag["focus"] == p_exp.run_id
+    node_ids = {n["id"] for n in dag["nodes"]}
+    assert node_ids == {p_base.run_id, p_exp.run_id, p_ev.run_id, p_srv.run_id, p_rl.run_id}
+    edges = {(e["source"], e["target"]) for e in dag["edges"]}
+    assert (p_base.run_id, p_exp.run_id) in edges
+    assert {dst for src, dst in edges if src == p_exp.run_id} == {
+        p_ev.run_id,
+        p_srv.run_id,
+        p_rl.run_id,
+    }
 
 
 def test_vllm_serve_pd_builds_coordinated_three_step_group(tmp_path: Path) -> None:

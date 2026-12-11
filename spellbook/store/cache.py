@@ -38,15 +38,18 @@ class CacheState:
         return self.state in ("completed", "active")
 
 
-def detect_checkpoint_step(checkpoints_dir: Path) -> int | None:
-    """Return the latest saved checkpoint step under ``checkpoints_dir``, or ``None``."""
+def detect_checkpoint_step(checkpoints_dir: Path, *, require_marker: bool = False) -> int | None:
+    """Return the latest saved checkpoint step under ``checkpoints_dir``, or ``None``.
+
+    When ``require_marker=True``, only trusts ``latest_checkpointed_iteration.txt``
+    (avoiding false hits on partially written ``iter_*`` directories after a crash).
+    """
     marker = checkpoints_dir / "latest_checkpointed_iteration.txt"
     if marker.is_file():
         text = marker.read_text().strip()
         if text.isdigit():
             return int(text)
-
-    if not checkpoints_dir.is_dir():
+    if require_marker or not checkpoints_dir.is_dir():
         return None
     steps: list[int] = []
     for entry in checkpoints_dir.iterdir():
@@ -126,27 +129,37 @@ def evaluate_manifest_cache(
 
     artifacts = manifest.get("artifacts", {})
     ckpt_dir = Path(artifacts.get("checkpoints", str(run_dir / "outputs" / "checkpoints")))
-    latest_step = detect_checkpoint_step(ckpt_dir)
+    verified_step = detect_checkpoint_step(ckpt_dir, require_marker=True)
+    latest_step = verified_step if verified_step is not None else detect_checkpoint_step(ckpt_dir)
 
-    # 1. Strong completion via checkpoint step reaching target_step (even if manifest lagged).
-    if req_step is not None and latest_step is not None and latest_step >= int(req_step):
+    # 1. Strong completion requires verified latest_checkpointed_iteration.txt >= target_step.
+    if req_step is not None and verified_step is not None and verified_step >= int(req_step):
         ok_paths, _ = _verify_expected_paths(run_dir, req_paths)
         if ok_paths:
             return CacheState(
                 state="completed",
-                reason=f"checkpoint step {latest_step} >= target {req_step}",
+                reason=f"checkpoint step {verified_step} >= target {req_step}",
                 run_id=run_id,
                 name=name,
                 run_dir=run_dir,
-                latest_step=latest_step,
+                latest_step=verified_step,
             )
 
-    # 2. Manifest marked COMPLETED + verify any expected artifacts exist on disk.
+    # 2. Manifest marked COMPLETED + verify any expected artifacts and checkpoint progress.
     if status == "COMPLETED":
-        if req_step is not None and latest_step is not None and latest_step < int(req_step):
+        if req_step is not None and verified_step is not None and verified_step < int(req_step):
             return CacheState(
                 state="partial",
-                reason=f"checkpoint step {latest_step} < target {req_step}",
+                reason=f"checkpoint step {verified_step} < target {req_step}",
+                run_id=run_id,
+                name=name,
+                run_dir=run_dir,
+                latest_step=verified_step,
+            )
+        if req_step is not None and verified_step is None and latest_step is not None:
+            return CacheState(
+                state="partial",
+                reason=f"unverified checkpoint dir at step {latest_step} (missing marker)",
                 run_id=run_id,
                 name=name,
                 run_dir=run_dir,
@@ -161,7 +174,7 @@ def evaluate_manifest_cache(
                 run_id=run_id,
                 name=name,
                 run_dir=run_dir,
-                latest_step=latest_step,
+                latest_step=verified_step,
             )
         return CacheState(
             state="miss",
@@ -169,7 +182,7 @@ def evaluate_manifest_cache(
             run_id=run_id,
             name=name,
             run_dir=run_dir,
-            latest_step=latest_step,
+            latest_step=verified_step,
         )
 
     # 3. Active job guard (RUNNING / SUBMITTED), verified against squeue when available.

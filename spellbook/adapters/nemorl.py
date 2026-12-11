@@ -57,9 +57,6 @@ def train(
     if env:
         run_env.update(env)
 
-    config_arg = (
-        str(config) if isinstance(config, (str, Path)) else "$SB_RUN_DIR/nemorl_config.yaml"
-    )
     spec: dict[str, Any] = {
         "entrypoint": entrypoint,
         "config": str(config) if isinstance(config, (str, Path)) else config,
@@ -74,7 +71,6 @@ def train(
         "numa_membind": numa_membind,
     }
 
-    driver_parts = ["python3", entrypoint, "--config", config_arg, *override_list]
     if isinstance(config, dict):
         import yaml
 
@@ -83,9 +79,12 @@ def train(
             "cat > \"$SB_RUN_DIR/nemorl_config.yaml\" <<'SB_NEMORL_YAML'\n"
             f"{yaml_text}SB_NEMORL_YAML\n"
         )
+        config_flag = '--config "$SB_RUN_DIR/nemorl_config.yaml"'
     else:
         setup_cfg = ""
+        config_flag = f"--config {shlex.quote(str(config))}"
 
+    overrides_shell = f" {shlex.join(override_list)}" if override_list else ""
     model_override = ' "policy.model_name=$SB_INPUT_MODEL"' if init_from is not None else ""
     ckpt_override = ' "checkpointing.checkpoint_dir=$SB_RUN_DIR/outputs/checkpoints"'
     log_override = ' "logger.log_dir=$SB_RUN_DIR/outputs/nemorl_logs"'
@@ -96,7 +95,8 @@ def train(
         f"{setup_cfg}"
         'export NRL_JOB_START_EPOCH="${NRL_JOB_START_EPOCH:-$(date +%s)}"\n'
         f"cd {shlex.quote(nemo_root)}\n"
-        f"exec {shlex.join(driver_parts)}{model_override}{ckpt_override}{log_override}\n"
+        f"exec python3 {shlex.quote(entrypoint)} {config_flag}{overrides_shell}"
+        f"{model_override}{ckpt_override}{log_override}\n"
     )
 
     ray_shim = RayShim(

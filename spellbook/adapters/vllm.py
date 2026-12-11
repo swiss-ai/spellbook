@@ -6,9 +6,25 @@ import dataclasses
 import shlex
 from typing import Any
 
-from spellbook.megatron.flags import to_args as kebab_args
 from spellbook.runner import Hook, HttpReady, Resources, SourceOverlay, Step
 from spellbook.store import Run, Strictness
+
+
+def _vllm_cli_args(args: dict[str, Any]) -> list[str]:
+    """Convert ``vllm_args`` dict to CLI argv tokens without Megatron-specific aliases."""
+    tokens: list[str] = []
+    for key, val in args.items():
+        if val is None or val is False or val == "" or val == []:
+            continue
+        flag = key if key.startswith("--") else f"--{key.replace('_', '-')}"
+        if val is True:
+            tokens.append(flag)
+        elif isinstance(val, (list, tuple)):
+            tokens.append(flag)
+            tokens.extend(str(item) for item in val)
+        else:
+            tokens.extend([flag, str(val)])
+    return tokens
 
 
 def serve(
@@ -21,6 +37,7 @@ def serve(
     enable_expert_parallel: bool = False,
     port: int = 8000,
     master_port: int = 13345,
+    ready_timeout: float = 300.0,
     vllm_args: dict[str, Any] | None = None,
     resources: Resources | None = None,
     parent: str | Run | None = None,
@@ -40,7 +57,7 @@ def serve(
             f"For pp > 1, tp * pp ({tp * pp}) must equal nodes * gpus_per_node ({res.nodes * res.gpus_per_node})."
         )
 
-    extra_flags = kebab_args(dict(vllm_args or {}))
+    extra_flags = _vllm_cli_args(dict(vllm_args or {}))
     base_flags = [
         "vllm",
         "serve",
@@ -90,7 +107,7 @@ def serve(
         name="vllm",
         bash=bash_body,
         ranks_per_node=1,
-        ready=HttpReady(f":{port}/health"),
+        ready=HttpReady(f":{port}/health", timeout=ready_timeout),
     )
     return Run(
         name=name,

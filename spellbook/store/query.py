@@ -1,10 +1,9 @@
-"""Lineage queries: list, show, layered diff, and parent/input tree."""
+"""Lineage queries: list, show, and layered semantic/exec/env diff."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from spellbook.store.dag import build_dag
 from spellbook.store.manifest import Store
 
 
@@ -116,70 +115,4 @@ def format_diff(diff: dict[str, Any]) -> str:
             lines.append(f"  {key}: {va!r} -> {vb!r}")
     if not any_change:
         lines.append("  (no differences)")
-    return "\n".join(lines)
-
-
-def lineage_tree(store: Store, ref: str | None = None) -> dict[str, Any]:
-    """Build the parent/input lineage tree view from ``build_dag()``."""
-    dag = build_dag(store, ref=ref)
-    by_id = {n["id"]: n for n in dag["nodes"]}
-    children_of: dict[str, list[tuple[str, str]]] = {nid: [] for nid in by_id}
-    has_parent: set[str] = set()
-    for edge in dag["edges"]:
-        label = (
-            "parent"
-            if edge.get("kind") == "parent"
-            else f"in:{edge.get('input_name') or edge['label']}"
-        )
-        children_of[edge["source"]].append((label, edge["target"]))
-        has_parent.add(edge["target"])
-
-    roots = [nid for nid in by_id if nid not in has_parent]
-    if not roots and dag["focus"]:
-        roots = [dag["focus"]]
-
-    def build_node(rid: str, edge: str | None, seen: set[str]) -> dict[str, Any]:
-        node = by_id[rid]
-        return {
-            "id": rid,
-            "name": node["name"],
-            "kind": node["kind"],
-            "status": node["status"],
-            "edge": edge,
-            "focus": node["focus"],
-            "children": [
-                build_node(cid, lbl, seen | {rid})
-                for lbl, cid in children_of[rid]
-                if cid not in seen
-            ],
-        }
-
-    return {"focus": dag["focus"], "roots": [build_node(r, None, set()) for r in roots]}
-
-
-def format_tree(tree: dict[str, Any]) -> str:
-    roots = tree.get("roots", [])
-    if not roots:
-        return "(no runs in store)"
-    lines: list[str] = []
-
-    def _render(node: dict[str, Any], prefix: str, is_last: bool, is_root: bool) -> None:
-        edge = f"[{node['edge']}] " if node.get("edge") else ""
-        marker = " *" if node.get("focus") else ""
-        label = f"{edge}#{node['id']} {node['name']} ({node['kind']}, {node['status']}){marker}"
-        if is_root:
-            lines.append(label)
-            child_prefix = ""
-        else:
-            branch = "└── " if is_last else "├── "
-            lines.append(prefix + branch + label)
-            child_prefix = prefix + ("    " if is_last else "│   ")
-        children = node.get("children", [])
-        for idx, child in enumerate(children):
-            _render(child, child_prefix, idx == len(children) - 1, False)
-
-    for idx, root in enumerate(roots):
-        if idx > 0:
-            lines.append("")
-        _render(root, "", True, True)
     return "\n".join(lines)
