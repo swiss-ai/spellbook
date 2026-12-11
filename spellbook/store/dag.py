@@ -209,8 +209,12 @@ def format_ascii_tree(dag: dict[str, Any]) -> str:
     ) -> None:
         node = by_id[rid]
         edge_lbl = f"[{edge}] " if edge else ""
+        wb_id = (node.get("wandb") or {}).get("run_id")
+        wb_tag = f" [wandb:{wb_id}]" if wb_id else ""
         marker = " *" if node.get("focus") else ""
-        label = f"{edge_lbl}#{rid} {node['name']} ({node['kind']}, {node['status']}){marker}"
+        label = (
+            f"{edge_lbl}#{rid} {node['name']} ({node['kind']}, {node['status']}){wb_tag}{marker}"
+        )
         if is_root:
             lines.append(label)
             child_prefix = ""
@@ -251,7 +255,12 @@ def format_mermaid(dag: dict[str, Any]) -> str:
         nid = _mermaid_node_id(node["id"])
         title = _mermaid_escape(f"#{node['id']} {node['name']}")
         meta = _mermaid_escape(f"{node['kind']} [{node['status']}]")
-        lines.append(f'  {nid}["{title}\\n{meta}"]')
+        wb_id = (node.get("wandb") or {}).get("run_id")
+        if wb_id:
+            wb_line = _mermaid_escape(f"wandb: {wb_id}")
+            lines.append(f'  {nid}["{title}\\n{meta}\\n{wb_line}"]')
+        else:
+            lines.append(f'  {nid}["{title}\\n{meta}"]')
 
     if edges:
         lines.append("")
@@ -322,6 +331,9 @@ def format_html(dag: dict[str, Any]) -> str:
     --select: #16202A;
     --compare: #8A4B08;
     --compare-bg: #FEF4E6;
+    --wandb-bg: #FEF3C7;
+    --wandb-fg: #92400E;
+    --wandb-border: #D97706;
     --font-ui: "IBM Plex Sans", "Inter", system-ui, -apple-system, sans-serif;
     --font-mono: "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
   }}
@@ -351,6 +363,9 @@ def format_html(dag: dict[str, Any]) -> str:
     --select: #E6EDF3;
     --compare: #E5A04B;
     --compare-bg: #2E2212;
+    --wandb-bg: #3B2A0E;
+    --wandb-fg: #FCD34D;
+    --wandb-border: #B45309;
   }}
   * {{ box-sizing: border-box; }}
   html, body {{
@@ -419,7 +434,7 @@ def format_html(dag: dict[str, Any]) -> str:
     display: inline-flex;
     gap: 4px;
   }}
-  button.btn {{
+  button.btn, a.btn {{
     padding: 5px 10px;
     border: 1px solid var(--rule);
     border-radius: 6px;
@@ -429,9 +444,18 @@ def format_html(dag: dict[str, Any]) -> str:
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
   }}
-  button.btn:hover {{ background: var(--paper); }}
-  button.btn:focus-visible {{ outline: 2px solid var(--active); outline-offset: 1px; }}
+  button.btn:hover, a.btn:hover {{ background: var(--paper); }}
+  button.btn:focus-visible, a.btn:focus-visible {{ outline: 2px solid var(--active); outline-offset: 1px; }}
+  a.btn.wandb-btn {{
+    background: var(--wandb-bg);
+    border-color: var(--wandb-border);
+    color: var(--wandb-fg);
+  }}
+  a.btn.wandb-btn:hover {{ filter: brightness(0.96); }}
   button.btn.active {{
     background: var(--ink);
     border-color: var(--ink);
@@ -622,7 +646,7 @@ def format_html(dag: dict[str, Any]) -> str:
       <span class="meta" title="{store_label}">{focus_label}</span>
     </div>
     <div class="controls">
-      <input id="search" class="search" type="search" placeholder="Filter by hash, name, or kind..." aria-label="Filter runs" />
+      <input id="search" class="search" type="search" placeholder="Filter by hash, name, kind, or W&B..." aria-label="Filter runs" />
       <div class="pill-group" role="group" aria-label="Status filter">
         <button class="btn active" data-status="ALL">All</button>
         <button class="btn" data-status="COMPLETED">Completed</button>
@@ -683,6 +707,9 @@ function getThemePalette() {{
     pillBg: cssVar("--pill-bg"),
     pillStroke: cssVar("--pill-stroke"),
     pillText: cssVar("--pill-text"),
+    wandbBg: cssVar("--wandb-bg"),
+    wandbFg: cssVar("--wandb-fg"),
+    wandbBorder: cssVar("--wandb-border"),
     status: {{
       completed: {{ fill: cssVar("--ok-bg"), stroke: cssVar("--ok"), dot: cssVar("--ok") }},
       running:   {{ fill: cssVar("--active-bg"), stroke: cssVar("--active"), dot: cssVar("--active") }},
@@ -823,7 +850,8 @@ function matchesFilter(node) {{
     if (bucket !== target) return false;
   }}
   if (!q) return true;
-  const hay = `${{node.id}} ${{node.name}} ${{node.kind}} ${{node.status}}`.toLowerCase();
+  const wb = node.wandb || {{}};
+  const hay = `${{node.id}} ${{node.name}} ${{node.kind}} ${{node.status}} ${{wb.entity || ""}} ${{wb.project || ""}} ${{wb.run_id || ""}} ${{wb.name || ""}}`.toLowerCase();
   return hay.includes(q);
 }}
 
@@ -988,6 +1016,30 @@ function renderGraph() {{
     statusText.textContent = node.status + (node.jobs && node.jobs.length ? ` (${{node.jobs.length}} job${{node.jobs.length === 1 ? "" : "s"}})` : "");
     g.appendChild(statusText);
 
+    if (node.wandb && (node.wandb.run_id || node.wandb.project || node.wandb.url)) {{
+      g.appendChild(svgEl("rect", {{
+        x: NODE_W - 48,
+        y: 50,
+        width: 38,
+        height: 16,
+        rx: 4,
+        fill: pal.wandbBg,
+        stroke: pal.wandbBorder,
+        "stroke-width": "0.9",
+      }}));
+      const wbText = svgEl("text", {{
+        x: NODE_W - 29,
+        y: 61.5,
+        "text-anchor": "middle",
+        "font-family": "var(--font-mono)",
+        "font-size": "9.5",
+        "font-weight": "700",
+        fill: pal.wandbFg,
+      }});
+      wbText.textContent = "W&B";
+      g.appendChild(wbText);
+    }}
+
     g.addEventListener("click", (ev) => {{
       ev.stopPropagation();
       if (ev.shiftKey && state.selectedId && state.selectedId !== node.id) {{
@@ -1073,6 +1125,24 @@ function renderDrawer() {{
   const sourceHtml = node.source
     ? `<div class="section"><h3>Frozen source</h3><pre class="code">${{escapeHtml(JSON.stringify(node.source, null, 2))}}</pre></div>`
     : "";
+  const wb = node.wandb || null;
+  const wbUrl = wb && typeof wb.url === "string" && /^https?:\\/\\//.test(wb.url) ? wb.url : null;
+  const wandbBtnHtml = wbUrl
+    ? `<a class="btn wandb-btn" href="${{escapeHtml(wbUrl)}}" target="_blank" rel="noopener noreferrer">Open in W&amp;B</a>`
+    : "";
+  const wandbHtml = wb
+    ? `<div class="section">
+        <h3>Weights &amp; Biases</h3>
+        <dl class="kv">
+          <dt>entity</dt><dd>${{escapeHtml(wb.entity || "-")}}</dd>
+          <dt>project</dt><dd>${{escapeHtml(wb.project || "-")}}</dd>
+          <dt>run_id</dt><dd>${{escapeHtml(wb.run_id || "-")}}</dd>
+          <dt>name</dt><dd>${{escapeHtml(wb.name || "-")}}</dd>
+          <dt>resume</dt><dd>${{escapeHtml(wb.resume || "-")}}</dd>
+          ${{wbUrl ? `<dt>url</dt><dd><a href="${{escapeHtml(wbUrl)}}" target="_blank" rel="noopener noreferrer" style="color:var(--active);">${{escapeHtml(wbUrl)}}</a></dd>` : ""}}
+        </dl>
+      </div>`
+    : "";
 
   drawer.innerHTML = `
     <h2>${{escapeHtml(node.name)}}</h2>
@@ -1084,7 +1154,9 @@ function renderDrawer() {{
     <div class="drawer-actions">
       <button id="copy-show" class="btn">Copy sb show</button>
       <button id="copy-rerun" class="btn">Copy sb rerun</button>
+      ${{wandbBtnHtml}}
     </div>
+    ${{wandbHtml}}
     <div class="section">
       <h3>Hashes (${{escapeHtml(node.strictness || "exec")}})</h3>
       <dl class="kv">

@@ -11,6 +11,38 @@ from spellbook.runner import Hook, RayShim, Resources, SourceOverlay, Step
 from spellbook.store import Run, Strictness
 
 
+def _extract_nemorl_wandb(
+    config: str | Path | dict[str, Any], overrides: list[str]
+) -> dict[str, str]:
+    """Read ``logger.wandb.*`` settings from a dict config and Hydra CLI overrides."""
+    enabled: bool | None = None
+    out: dict[str, str] = {}
+    if isinstance(config, dict):
+        logger_cfg = config.get("logger")
+        if isinstance(logger_cfg, dict):
+            if isinstance(logger_cfg.get("wandb_enabled"), bool):
+                enabled = logger_cfg["wandb_enabled"]
+            wb = logger_cfg.get("wandb")
+            if isinstance(wb, dict):
+                for key in ("project", "entity", "name", "id"):
+                    val = wb.get(key)
+                    if val is not None and str(val).strip():
+                        out[key] = str(val).strip()
+    for item in overrides:
+        if "=" not in item:
+            continue
+        raw_key, raw_val = item.split("=", 1)
+        key = raw_key.lstrip("+~").strip()
+        val = raw_val.strip().strip("\"'")
+        if key == "logger.wandb_enabled":
+            enabled = val.lower() not in {"false", "0", "no"}
+        elif key.startswith("logger.wandb."):
+            sub = key.removeprefix("logger.wandb.")
+            if sub in {"project", "entity", "name", "id"} and val and val.lower() != "null":
+                out[sub] = val
+    return {} if enabled is False else out
+
+
 def train(
     name: str,
     *,
@@ -29,6 +61,10 @@ def train(
     env: dict[str, str] | None = None,
     hooks: list[Hook] | None = None,
     overlays: list[SourceOverlay] | None = None,
+    wandb_project: str | None = None,
+    wandb_entity: str | None = None,
+    wandb_id: str | None = None,
+    wandb_resume: str | None = None,
     strictness: Strictness = "exec",
 ) -> Run:
     """Build a tracked NeMo-RL ``Run`` using the Alps GH200 ``RayShim``."""
@@ -111,6 +147,13 @@ def train(
         ranks_per_node=1,
         rank_shim=ray_shim,
     )
+    wb_cfg = _extract_nemorl_wandb(config, override_list)
+    resolved_wandb_project = wandb_project or wb_cfg.get("project")
+    resolved_wandb_entity = wandb_entity or wb_cfg.get("entity")
+    resolved_wandb_id = wandb_id or wb_cfg.get("id")
+    if wb_cfg.get("name"):
+        run_env.setdefault("WANDB_NAME", wb_cfg["name"])
+
     return Run(
         name=name,
         kind="nemorl.train",
@@ -125,4 +168,8 @@ def train(
         inputs=inputs,
         strictness=strictness,
         mount_inputs_ro=init_from is not None,
+        wandb_project=resolved_wandb_project,
+        wandb_entity=resolved_wandb_entity,
+        wandb_id=resolved_wandb_id,
+        wandb_resume=wandb_resume,
     )

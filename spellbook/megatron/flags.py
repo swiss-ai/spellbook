@@ -68,7 +68,8 @@ _SKIP = frozenset(
         # debugpy fields — handled by the template
         "debug",
         "debug_port",
-        # W&B resume — injected as env vars (WANDB_RUN_ID, WANDB_RESUME), not a Megatron flag
+        # W&B fields — injected as env vars (WANDB_ENTITY, WANDB_RUN_ID, WANDB_RESUME), not Megatron flags
+        "wandb_entity",
         "wandb_id",
         "torchrun_standalone",
         "extra_args",

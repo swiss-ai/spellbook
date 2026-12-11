@@ -161,3 +161,97 @@ def test_mermaid_and_html_renderers_and_cli(
     parsed = json.loads(capsys.readouterr().out)
     assert len(parsed["nodes"]) == 6
     assert len(parsed["edges"]) == 4
+
+
+def test_wandb_entity_resolution_and_dag_rendering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from spellbook.adapters import megatron, nemorl
+    from spellbook.store.dag import format_ascii_tree
+
+    store = Store(tmp_path / "store")
+    res = Resources(env=None)
+
+    # 1. Explicit wandb_entity on megatron.train + auto wandb_id
+    monkeypatch.delenv("WANDB_ENTITY", raising=False)
+    monkeypatch.delenv("WANDB_BASE_URL", raising=False)
+    monkeypatch.setenv("WANDB_CONFIG_DIR", str(tmp_path / "empty-wandb-cfg"))
+
+    m_prep = megatron.train(
+        "m-explicit",
+        {"num_layers": 2},
+        resources=res,
+        wandb_project="apertus-pretrain",
+        wandb_entity="swiss-ai",
+        wandb_id="auto",
+    ).prepare(store)
+    wb1 = m_prep.manifest["wandb"]
+    assert wb1["entity"] == "swiss-ai"
+    assert wb1["project"] == "apertus-pretrain"
+    assert wb1["run_id"] == f"sb-{m_prep.run_id}"
+    assert wb1["url"] == f"https://wandb.ai/swiss-ai/apertus-pretrain/runs/sb-{m_prep.run_id}"
+    assert m_prep.job.env["WANDB_ENTITY"] == "swiss-ai"
+
+    # 2. Fallback to ~/.config/wandb/settings (via WANDB_CONFIG_DIR) + custom base_url
+    cfg_dir = tmp_path / "wandb-cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "settings").write_text(
+        "[default]\nentity = cscs-team\nbase_url = https://wandb.internal.local/\n"
+    )
+    monkeypatch.setenv("WANDB_CONFIG_DIR", str(cfg_dir))
+
+    n_prep = nemorl.train(
+        "rl-settings",
+        config="/opt/nemo-rl/examples/configs/grpo_math_1B.yaml",
+        overrides=["logger.wandb.project=apertus-rl", "logger.wandb.id=rl-run-42"],
+        resources=res,
+        parent=m_prep.run_id,
+    ).prepare(store)
+    wb2 = n_prep.manifest["wandb"]
+    assert wb2["entity"] == "cscs-team"
+    assert wb2["project"] == "apertus-rl"
+    assert wb2["run_id"] == "rl-run-42"
+    assert wb2["url"] == "https://wandb.internal.local/cscs-team/apertus-rl/runs/rl-run-42"
+
+    # 3. Shell WANDB_ENTITY overrides ~/.config/wandb/settings
+    monkeypatch.setenv("WANDB_ENTITY", "env-team")
+    env_prep = Run(
+        name="env-entity",
+        kind="custom",
+        command=["echo", "env"],
+        host=True,
+        resources=res,
+        wandb_project="my-proj",
+        wandb_id="auto",
+    ).prepare(store)
+    assert env_prep.manifest["wandb"]["entity"] == "env-team"
+    assert env_prep.manifest["wandb"]["url"] == (
+        f"https://wandb.internal.local/env-team/my-proj/runs/sb-{env_prep.run_id}"
+    )
+
+    # 4. Non-W&B runs do NOT pick up ~/.config/wandb/settings or WANDB_ENTITY
+    plain = Run(
+        name="plain-eval",
+        kind="custom",
+        command=["echo", "ok"],
+        host=True,
+        resources=res,
+    ).prepare(store)
+    assert "wandb" not in plain.manifest
+
+    # 5. Render across Mermaid, ASCII, and HTML
+    dag = build_dag(store)
+    mmd = format_mermaid(dag)
+    assert f"wandb: sb-{m_prep.run_id}" in mmd
+    assert "wandb: rl-run-42" in mmd
+    assert "click " not in mmd
+
+    ascii_tree = format_ascii_tree(dag)
+    assert f"[wandb:sb-{m_prep.run_id}]" in ascii_tree
+    assert "[wandb:rl-run-42]" in ascii_tree
+
+    html_doc = format_html(dag)
+    assert "Open in W&amp;B" in html_doc
+    assert "Weights &amp; Biases" in html_doc
+    assert f"https://wandb.ai/swiss-ai/apertus-pretrain/runs/sb-{m_prep.run_id}" in html_doc
+    assert "https://wandb.internal.local/cscs-team/apertus-rl/runs/rl-run-42" in html_doc

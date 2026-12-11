@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import configparser
 import dataclasses
 import json
 import os
@@ -274,6 +275,108 @@ class Store:
             return None
 
 
+def _read_wandb_settings() -> dict[str, str]:
+    """Read default W&B settings (entity, base_url) from ``~/.config/wandb/settings``."""
+    cfg_dir = os.environ.get("WANDB_CONFIG_DIR")
+    settings_path = (
+        Path(cfg_dir).expanduser() / "settings"
+        if cfg_dir
+        else Path.home() / ".config" / "wandb" / "settings"
+    )
+    if not settings_path.is_file():
+        return {}
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(settings_path)
+    except configparser.Error:
+        return {}
+    if not parser.has_section("default"):
+        return {}
+    return {k: v.strip() for k, v in parser.items("default") if v.strip()}
+
+
+def _resolve_wandb(
+    *,
+    name: str,
+    run_id: str,
+    job_env: dict[str, str],
+    wandb_project: str | None,
+    wandb_entity: str | None,
+    wandb_id: str | None,
+    wandb_resume: str | None,
+) -> dict[str, str]:
+    """Populate W&B env vars on ``job_env`` and return ``manifest['wandb']`` metadata."""
+    if not any(
+        (
+            wandb_project,
+            wandb_entity,
+            wandb_id,
+            wandb_resume,
+            job_env.get("WANDB_PROJECT"),
+            job_env.get("WANDB_ENTITY"),
+            job_env.get("WANDB_RUN_ID"),
+        )
+    ):
+        return {}
+
+    settings = _read_wandb_settings()
+    project = wandb_project or job_env.get("WANDB_PROJECT")
+    entity = (
+        wandb_entity
+        or job_env.get("WANDB_ENTITY")
+        or os.environ.get("WANDB_ENTITY")
+        or settings.get("entity")
+    )
+    base_url = (
+        job_env.get("WANDB_BASE_URL")
+        or os.environ.get("WANDB_BASE_URL")
+        or settings.get("base_url")
+        or "https://wandb.ai"
+    ).rstrip("/")
+
+    meta: dict[str, str] = {}
+    if project:
+        job_env["WANDB_PROJECT"] = project
+        meta["project"] = project
+    if entity:
+        job_env["WANDB_ENTITY"] = entity
+        meta["entity"] = entity
+    if base_url != "https://wandb.ai":
+        job_env.setdefault("WANDB_BASE_URL", base_url)
+
+    resolved_id: str | None = None
+    if wandb_id == "auto" or (wandb_id is None and wandb_resume == "allow"):
+        resolved_id = f"sb-{run_id}"
+        resolved_resume = wandb_resume or "allow"
+        job_env["WANDB_RUN_ID"] = resolved_id
+        job_env["WANDB_RESUME"] = resolved_resume
+        job_env.setdefault("WANDB_NAME", f"{name}-{run_id}")
+        meta["run_id"] = resolved_id
+        meta["resume"] = resolved_resume
+    elif wandb_id:
+        resolved_id = wandb_id
+        resolved_resume = wandb_resume or "must"
+        job_env["WANDB_RUN_ID"] = wandb_id
+        job_env["WANDB_RESUME"] = resolved_resume
+        meta["run_id"] = wandb_id
+        meta["resume"] = resolved_resume
+    else:
+        if job_env.get("WANDB_RUN_ID"):
+            resolved_id = job_env["WANDB_RUN_ID"]
+            meta["run_id"] = resolved_id
+        if wandb_resume:
+            job_env["WANDB_RESUME"] = wandb_resume
+            meta["resume"] = wandb_resume
+
+    if job_env.get("WANDB_NAME"):
+        meta["name"] = job_env["WANDB_NAME"]
+    if entity and project and resolved_id:
+        meta["url"] = f"{base_url}/{entity}/{project}/runs/{resolved_id}"
+    elif entity and project:
+        meta["url"] = f"{base_url}/{entity}/{project}"
+    return meta
+
+
 @dataclasses.dataclass(frozen=True)
 class PreparedRun:
     """Materialized, hashed, and rendered Run ready for inspection or submission."""
@@ -318,6 +421,7 @@ class Run:
     mount_inputs_ro: bool = False
     artifacts: dict[str, str] = dataclasses.field(default_factory=dict)
     wandb_project: str | None = None
+    wandb_entity: str | None = None
     wandb_id: str | None = None
     wandb_resume: str | None = None
     source_file: str | Path | None = None
@@ -404,6 +508,7 @@ class Run:
             "mount_inputs_ro": overrides.pop("mount_inputs_ro", self.mount_inputs_ro),
             "artifacts": overrides.pop("artifacts", dict(self.artifacts)),
             "wandb_project": overrides.pop("wandb_project", self.wandb_project),
+            "wandb_entity": overrides.pop("wandb_entity", self.wandb_entity),
             "wandb_id": overrides.pop("wandb_id", default_wandb_id),
             "wandb_resume": overrides.pop("wandb_resume", self.wandb_resume),
             "source_file": overrides.pop("source_file", self.source_file),
@@ -572,27 +677,15 @@ class Run:
 
         job_steps = list(self.steps)
         job_env = dict(self.env)
-        wandb_meta: dict[str, str] = {}
-        if self.wandb_project:
-            job_env["WANDB_PROJECT"] = self.wandb_project
-            wandb_meta["project"] = self.wandb_project
-        if self.wandb_id == "auto" or (self.wandb_id is None and self.wandb_resume == "allow"):
-            resolved_wandb_id = f"sb-{run_id}"
-            resolved_resume = self.wandb_resume or "allow"
-            job_env["WANDB_RUN_ID"] = resolved_wandb_id
-            job_env["WANDB_RESUME"] = resolved_resume
-            job_env.setdefault("WANDB_NAME", f"{self.name}-{run_id}")
-            wandb_meta["run_id"] = resolved_wandb_id
-            wandb_meta["resume"] = resolved_resume
-        elif self.wandb_id:
-            resolved_resume = self.wandb_resume or "must"
-            job_env["WANDB_RUN_ID"] = self.wandb_id
-            job_env["WANDB_RESUME"] = resolved_resume
-            wandb_meta["run_id"] = self.wandb_id
-            wandb_meta["resume"] = resolved_resume
-        elif self.wandb_resume:
-            job_env["WANDB_RESUME"] = self.wandb_resume
-            wandb_meta["resume"] = self.wandb_resume
+        wandb_meta = _resolve_wandb(
+            name=self.name,
+            run_id=run_id,
+            job_env=job_env,
+            wandb_project=self.wandb_project,
+            wandb_entity=self.wandb_entity,
+            wandb_id=self.wandb_id,
+            wandb_resume=self.wandb_resume,
+        )
 
         job_resources = dataclasses.replace(self.resources, extra_mounts=extra_mounts)
         job = Job(

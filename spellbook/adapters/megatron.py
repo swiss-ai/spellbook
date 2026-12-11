@@ -72,6 +72,7 @@ _EXEC_KEYS = frozenset(
 _LOGGING_KEYS = frozenset(
     {
         "wandb_project",
+        "wandb_entity",
         "wandb_exp_name",
         "wandb_id",
         "wandb_save_dir",
@@ -111,6 +112,7 @@ def train(
     nsys: NsysProfile | None = None,
     debugpy: Debugpy | None = None,
     wandb_project: str | None = None,
+    wandb_entity: str | None = None,
     wandb_id: str | None = None,
     wandb_resume: str | None = None,
     auto_resume: bool = True,
@@ -122,6 +124,7 @@ def train(
     if effective_data_path is not None:
         cfg["data_path"] = str(effective_data_path)
     resolved_wandb_project = wandb_project or cfg.get("wandb_project")
+    resolved_wandb_entity = wandb_entity or cfg.get("wandb_entity")
     resolved_wandb_id = wandb_id or cfg.get("wandb_id")
     if resolved_wandb_project:
         cfg.setdefault("wandb_project", resolved_wandb_project)
@@ -212,6 +215,7 @@ def train(
         strictness=strictness,
         artifacts=artifacts,
         wandb_project=str(resolved_wandb_project) if resolved_wandb_project else None,
+        wandb_entity=str(resolved_wandb_entity) if resolved_wandb_entity else None,
         wandb_id=str(resolved_wandb_id) if resolved_wandb_id else None,
         wandb_resume=wandb_resume,
         cache_target_step=cache_target_step,
